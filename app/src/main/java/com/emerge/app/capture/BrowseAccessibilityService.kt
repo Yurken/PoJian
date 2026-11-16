@@ -18,6 +18,7 @@ open class BrowseAccessibilityService : AccessibilityService() {
     private var periodic: Job? = null
     private var pending: Job? = null
     private val sessions = CaptureSessionTracker()
+    private val entrySources = EntrySourceTracker()
     private var settingsJob: Job? = null
     private var monitorBridge: com.emerge.app.monitoring.MonitorAccessibilityBridge? = null
     private var latestType = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED
@@ -49,6 +50,7 @@ open class BrowseAccessibilityService : AccessibilityService() {
         app.captureDiagnostics.update { it.copy(connected = true, result = "服务已连接，等待浏览内容") }
         // A bounded periodic sample prevents endlessly animated feeds from starving the debounce.
         sessions.reset()
+        entrySources.reset()
         settingsJob?.cancel()
         settingsJob = scope.launch {
             combine(app.captureSettings.enabled, app.captureSettings.allowedPackages) { enabled, packages ->
@@ -57,6 +59,7 @@ open class BrowseAccessibilityService : AccessibilityService() {
                 pending?.cancel()
                 sampleMutex.withLock {
                     sessions.reset()
+                    entrySources.reset()
                     monitorBridge?.invalidateCapture()
                     app.captureDiagnostics.update { it.copy(result = when {
                         !enabled -> "采集已暂停"
@@ -160,7 +163,8 @@ open class BrowseAccessibilityService : AccessibilityService() {
                 return
             }
             val identityNodes = mutableListOf<IdentityNode>()
-            val text = PlatformTextCleaner.clean(extractText(root, identityNodes))
+            val signals = EntrySignalCollector()
+            val text = PlatformTextCleaner.clean(extractText(root, identityNodes, signals))
             // Page structure and identity still need gallery/follow controls, even when prose excludes them.
             val structureText = identityNodes.flatMap { listOf(it.text, it.description) }
                 .filter(String::isNotBlank).distinct().joinToString("\n")
@@ -171,6 +175,7 @@ open class BrowseAccessibilityService : AccessibilityService() {
                 return
             }
             if (WorkIdentityExtractor.isRecommendationList(activePackage, structureText, identityNodes)) {
+                entrySources.observe(activePackage, signals.toSignals(recommendationList = true), now)
                 sessions.reset()
                 app.captureDiagnostics.update { it.copy(result = "当前是推荐列表，摘要不计为已浏览作品；打开单篇后开始计数") }
                 return
@@ -178,13 +183,15 @@ open class BrowseAccessibilityService : AccessibilityService() {
             if (!app.captureSettings.isPermissionCurrent(activePackage, permission)) { sessions.reset(); return }
             val elapsed = android.os.SystemClock.elapsedRealtime()
             val hint = app.repository.resolveHint(activePackage, WorkIdentityExtractor.extract(activePackage, structureText, identityNodes))
+            val detail = hint.title.isNotBlank() || hint.author.isNotBlank() || hint.nativeId.isNotBlank()
+            val entrySource = entrySources.observe(activePackage, signals.toSignals(workDetail = detail), now)
             if (hint.page == WorkPage.NON_CONTENT ||
                 (hint.page == WorkPage.COMMENTS && !sessions.canAttachComments(activePackage))) {
                 sessions.pause()
                 app.captureDiagnostics.update { it.copy(result = "当前不是可识别作品，或评论缺少原视频上下文，未增加作品数") }
                 return
             }
-            val captured = sessions.sample(activePackage, text, now, elapsed, type, hint)
+            val captured = sessions.sample(activePackage, text, now, elapsed, type, hint, entrySource)
             if (monitorBridge?.captureRevision != bridgeRevision) { sessions.pause(); return }
             val capturedWindow = root.windowId
             root.recycle()
@@ -227,17 +234,30 @@ open class BrowseAccessibilityService : AccessibilityService() {
         name.startsWith("com.android.inputmethod") || name.contains("keyboard", ignoreCase = true)
 
     @Suppress("DEPRECATION")
-    private fun extractText(root: AccessibilityNodeInfo, identityNodes: MutableList<IdentityNode>): String {
+    private fun extractText(root: AccessibilityNodeInfo, identityNodes: MutableList<IdentityNode>,
+        signals: EntrySignalCollector): String {
         val lines = linkedSetOf<String>()
         var nodes = 0
         var length = 0
         val screen = Rect(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
             if (++nodes > 1500 || depth > 40 || length >= 16000) return
-            if (node.isPassword || node.isEditable) return
             val bounds = Rect()
             node.getBoundsInScreen(bounds)
+            // The query value itself is never read; only the presence of an input field is used.
+            if (node.isVisibleToUser && Rect.intersects(bounds, screen) && node.isEditable && !node.isPassword)
+                signals.searchInputVisible = true
+            if (node.isPassword || node.isEditable) return
             if (node.isVisibleToUser && Rect.intersects(bounds, screen)) {
+                val selected = node.isSelected
+                val label = node.text?.toString()?.trim().orEmpty()
+                val description = node.contentDescription?.toString()?.trim().orEmpty()
+                if (selected) {
+                    if (label.length in 1..40) signals.selectedLabels += label
+                    if (description.length in 1..40) signals.selectedLabels += description
+                }
+                if (EntrySourceClassifier.isSearchFilter(label)) signals.searchFilterLabels += label
+                if (EntrySourceClassifier.isSearchFilter(description)) signals.searchFilterLabels += description
                 identityNodes += IdentityNode(node.viewIdResourceName.orEmpty(),
                     node.text?.toString()?.trim()?.take(2000).orEmpty(),
                     node.contentDescription?.toString()?.trim()?.take(2000).orEmpty())
@@ -254,6 +274,15 @@ open class BrowseAccessibilityService : AccessibilityService() {
         }
         visit(root, 0)
         return lines.joinToString("\n").take(16000)
+    }
+
+    /** Visible structure only: no editable field value and no long paragraph becomes a label. */
+    private class EntrySignalCollector {
+        val selectedLabels = linkedSetOf<String>()
+        val searchFilterLabels = linkedSetOf<String>()
+        var searchInputVisible = false
+        fun toSignals(recommendationList: Boolean = false, workDetail: Boolean = false) =
+            EntrySignals(selectedLabels, searchInputVisible, searchFilterLabels, recommendationList, workDetail)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {

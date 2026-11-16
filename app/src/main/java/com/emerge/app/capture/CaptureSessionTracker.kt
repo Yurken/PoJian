@@ -51,7 +51,8 @@ internal class CaptureSessionTracker {
     }
 
     fun sample(packageName: String, text: String, now: Long, elapsed: Long, type: Int,
-        hint: WorkHint = WorkIdentityExtractor.extract(packageName, text)): CaptureSample {
+        hint: WorkHint = WorkIdentityExtractor.extract(packageName, text),
+        entrySource: EntrySource = EntrySource.UNKNOWN): CaptureSample {
         val old = session
         val gap = elapsed - lastElapsed
         val region = VisibilityIntervals.region(hint)
@@ -107,6 +108,7 @@ internal class CaptureSessionTracker {
             packageName = packageName, timestamp = if (measured > 0 && !clockDiscontinuity) old!!.endTimestamp else now, eventType = type,
             visibleText = text, endTimestamp = now, sampleCount = 1,
             workKey = content.workKey, identityMethod = content.identityMethod,
+            entrySource = if (splitSameWork && old != null) old.entrySource else entrySource.name,
             visibilityIntervals = if (measured > 0 && !clockDiscontinuity)
                 VisibilityIntervals.encode(listOf(VisibilityInterval(old!!.endTimestamp, now, measured,
                     if (region == lastRegion) region else VisibilityRegion.UNLOCATED))) else "",

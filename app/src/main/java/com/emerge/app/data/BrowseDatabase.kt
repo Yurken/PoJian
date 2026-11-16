@@ -3,9 +3,15 @@ package com.emerge.app.data
 import androidx.room.Database
 import androidx.room.RoomDatabase
 
-@Database(entities = [BrowseEvent::class, AudioSession::class, AudioTranscript::class, ObservedWork::class, BrowseSample::class, BrowseSemantic::class, MonitorTask::class, MonitorTaskInput::class, WorkThumbnail::class, WorkOriginal::class, DailyTopicRollupEntity::class, RollupContribution::class, RollupFact::class, RollupDirty::class, RollupMetadata::class], version = 10, exportSchema = true)
+@Database(entities = [BrowseEvent::class, AudioSession::class, AudioTranscript::class, ObservedWork::class, BrowseSample::class, BrowseSemantic::class, MonitorTask::class, MonitorTaskInput::class, WorkThumbnail::class, WorkOriginal::class, DailyTopicRollupEntity::class, RollupContribution::class, RollupFact::class, RollupDirty::class, RollupMetadata::class], version = 11, exportSchema = true)
 abstract class BrowseDatabase : RoomDatabase() {
     companion object {
+        val MIGRATION_10_11 = object : androidx.room.migration.Migration(10, 11) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                // Legacy rows stay UNKNOWN: the surface that produced them was never observed.
+                db.execSQL("ALTER TABLE browse_events ADD COLUMN entrySource TEXT NOT NULL DEFAULT 'UNKNOWN'")
+            }
+        }
         val MIGRATION_9_10 = object : androidx.room.migration.Migration(9, 10) {
             override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
                 DailyTopicRollupSchema.create(db)

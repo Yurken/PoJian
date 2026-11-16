@@ -53,4 +53,19 @@ class CaptureSessionTrackerTest {
         assertFalse(sample(elapsed = 3000, packageName = "com.other").continuing)
         assertFalse(sample(elapsed = 900).continuing)
     }
+
+    @Test fun entrySourceIsFixedWhenTheVisitStarts() {
+        val first = tracker.sample("com.reader", "A visible news story", 100_000, 1000, 32,
+            entrySource = EntrySource.ACTIVE_SEARCH)
+        assertEquals("ACTIVE_SEARCH", first.event.entrySource)
+        tracker.saved(first, 7L)
+        val next = tracker.sample("com.reader", "A visible news story", 101_000, 3000, 32,
+            entrySource = EntrySource.PASSIVE_FEED)
+        assertTrue(next.continuing)
+        assertEquals("ACTIVE_SEARCH", next.event.entrySource)
+        val another = tracker.sample("com.reader", "A different article about the same topic", 200_000, 20_000, 32,
+            entrySource = EntrySource.PASSIVE_FEED)
+        assertFalse(another.continuing)
+        assertEquals("PASSIVE_FEED", another.event.entrySource)
+    }
 }

@@ -19,7 +19,9 @@ import androidx.compose.ui.unit.sp
 import com.emerge.app.analysis.AnalysisState
 import com.emerge.app.analysis.CognitiveReport
 import com.emerge.app.analysis.EventSemantics
+import com.emerge.app.analysis.ObservationWindow
 import com.emerge.app.analysis.ViewpointTimeline
+import com.emerge.app.analysis.summarizeEntrySources
 import com.emerge.app.data.BrowseEvent
 import java.time.ZoneId
 
@@ -52,6 +54,9 @@ fun OverviewScreen(
 ) {
     val report = analysis.report?.takeIf { !analysis.stale && it.period == period.label }
     val zone = ZoneId.systemDefault()
+    val entrySources = remember(rawEvents, period, now, zone) {
+        summarizeEntrySources(rawEvents, ObservationWindow.forPeriod(period, now, zone))
+    }
     // Retain the topic snapshot across lazy card disposal; build it only in the background producer.
     val topicViewpoints = remember(rawEvents, semantics, period, now, report?.claims, report?.period, zone) {
         lazy { ViewpointTimeline.build(rawEvents, period, now, zone, report, semantics) }
@@ -65,7 +70,7 @@ fun OverviewScreen(
     ) {
         // 01 / 信息视野
         item(key = "cocoon") {
-            CocoonCard(analysis, period, visible = true)
+            CocoonCard(analysis, period, visible = true, entrySources = entrySources)
         }
 
         // 02 / 内容情绪时间线、时段详情与情绪统计。

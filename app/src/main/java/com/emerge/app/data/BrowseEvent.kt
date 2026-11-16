@@ -26,7 +26,8 @@ data class BrowseEvent(
     @ColumnInfo(defaultValue = "NULL") val workKey: String? = null,
     @ColumnInfo(defaultValue = "'unknown'") val identityMethod: String = "unknown",
     @ColumnInfo(defaultValue = "NULL") val visibilityIntervals: String? = null,
-    @ColumnInfo(defaultValue = "NULL") val parentEventId: Long? = null
+    @ColumnInfo(defaultValue = "NULL") val parentEventId: Long? = null,
+    @ColumnInfo(defaultValue = "'UNKNOWN'") val entrySource: String = com.emerge.app.capture.EntrySource.UNKNOWN.name
 )
 
 /** Non-destructive historical display: keep the stored snapshot valid for existing analysis. */

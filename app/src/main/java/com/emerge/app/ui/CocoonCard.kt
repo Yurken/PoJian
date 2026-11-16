@@ -22,12 +22,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import com.emerge.app.analysis.AnalysisState
+import com.emerge.app.analysis.EntrySourceSummary
 import com.emerge.app.analysis.repeatedEvidenceShare
 import com.emerge.app.analysis.reportNewFactMetric
 import java.util.Locale
 
 @Composable
-internal fun CocoonCard(state: AnalysisState, period: StatisticsPeriod, visible: Boolean) {
+internal fun CocoonCard(state: AnalysisState, period: StatisticsPeriod, visible: Boolean,
+    entrySources: EntrySourceSummary? = null) {
     val report = state.report?.takeIf { !state.stale && it.period == period.label }
     val exposure = report?.periodExposure
     val primary = exposure?.primary
@@ -131,6 +133,11 @@ internal fun CocoonCard(state: AnalysisState, period: StatisticsPeriod, visible:
                         label = "主要立场占比 · ${period.label}",
                         fraction = fraction,
                         color = DesignTokens.Blue
+                    )
+                    SwissMetricBar(
+                        label = "被动推荐接触占比 · ${period.label}",
+                        fraction = entrySources?.passiveFraction,
+                        color = DesignTokens.Emerald
                     )
                     SwissMetricBar(
                         label = "同源重复率",
