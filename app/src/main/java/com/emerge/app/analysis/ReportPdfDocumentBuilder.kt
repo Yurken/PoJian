@@ -16,6 +16,7 @@ internal class ReportPdfDocumentBuilder(
     private val existingContent by lazy { ReportPdfContent.from(report, appNames) }
     private val existingSections by lazy { splitExporterSections() }
     private val hasEmotionStatistics get() = report.emotionExposure.totalWorks > 0 || report.workStatistics?.total == 0
+    private val brief by lazy { PersonalReportBrief.build(report) }
 
     fun build(): ReportPdfDocument = ReportPdfDocument(
         title = existingContent.title,
@@ -29,9 +30,12 @@ internal class ReportPdfDocumentBuilder(
         sections = buildList {
             add(PdfDashboardSection("", listOf(PdfDashboardRow(
                 listOf(exposureCard(), activityCard()), listOf(1.15f, .85f)))))
+            takeawaysSection()?.let(::add)
             addAll(topicSections())
             add(emotionSection())
-            add(PdfDashboardSection("建议与核查", emptyList(), sectionBody("7. 建议与核查")))
+            guidanceSection()?.let(::add)
+            blindSpotsSection()?.let(::add)
+            add(recommendationsSection())
         },
         appendix = appendix()
     )
@@ -78,10 +82,71 @@ internal class ReportPdfDocumentBuilder(
                 }))
             }
         }
+        val tone = when {
+            share == null -> PdfDashboardTone.BLUE
+            share >= 0.75 -> PdfDashboardTone.ROSE
+            share >= 0.55 -> PdfDashboardTone.AMBER
+            share < 0.40 -> PdfDashboardTone.TEAL
+            else -> PdfDashboardTone.BLUE
+        }
         return PdfDashboardCard("信息视野 · ${report.period}", blocks,
-            badge = view?.title ?: "未统计", tone = PdfDashboardTone.BLUE,
+            badge = view?.title ?: "未统计", tone = tone,
             gauge = PdfDashboardGauge("主要立场占比", share?.let(::percent) ?: "未统计", share,
                 view?.let { listOf(it.subject, it.dimension, it.stance).filter(String::isNotBlank).joinToString(" · ") }.orEmpty()))
+    }
+
+    private fun takeawaysSection(): PdfDashboardSection? {
+        if (brief.takeaways.isEmpty()) return null
+        val blocks = brief.takeaways.map { item ->
+            ReportPdfBlock.Paragraph("${item.label}：${item.summary}")
+        }
+        return PdfDashboardSection("核心发现", emptyList(), blocks)
+    }
+
+    private fun guidanceSection(): PdfDashboardSection? {
+        if (brief.guidances.isEmpty()) return null
+        val cards = brief.guidances.take(12).map { guidance ->
+            val tags = listOf(guidance.scopeExtrapolation, guidance.certaintyUpgrade, guidance.emotionAmplification)
+                .filter(String::isNotBlank).distinct()
+            val blocks = buildList {
+                add(ReportPdfBlock.Heading("原文引用事实", 3))
+                add(ReportPdfBlock.Paragraph(guidance.factSpan, ReportPdfBlock.Kind.EVIDENCE))
+                add(ReportPdfBlock.Heading("过度推断结论", 3))
+                add(ReportPdfBlock.Paragraph(guidance.conclusionSpan, ReportPdfBlock.Kind.QUOTE))
+                if (tags.isNotEmpty()) add(note(tags.joinToString(" · ")))
+            }
+            PdfDashboardCard("情绪引导对照", blocks, badge = tags.firstOrNull() ?: "过度推断", tone = PdfDashboardTone.ROSE)
+        }
+        return PdfDashboardSection("情绪引导与过度推断", cards.chunked(2).map { PdfDashboardRow(it) })
+    }
+
+    private fun blindSpotsSection(): PdfDashboardSection? {
+        if (brief.blindSpots.isEmpty()) return null
+        val cards = brief.blindSpots.map { spot ->
+            val blocks = buildList {
+                add(ReportPdfBlock.Paragraph(spot.gapTip))
+                if (spot.sanitizedQuery.isNotBlank()) {
+                    add(source("检索词：${spot.sanitizedQuery}"))
+                }
+            }
+            PdfDashboardCard(spot.dimension, blocks, badge = "信息盲区", tone = PdfDashboardTone.AMBER)
+        }
+        return PdfDashboardSection("信息覆盖盲区", cards.chunked(2).map { PdfDashboardRow(it) })
+    }
+
+    private fun recommendationsSection(): PdfDashboardSection {
+        val actionCards = brief.actions.mapIndexed { index, action ->
+            val blocks = buildList {
+                add(ReportPdfBlock.Paragraph(action.detail))
+                action.query?.let { add(source("检索词：$it")) }
+            }
+            PdfDashboardCard("${index + 1}. ${action.title}", blocks, tone = PdfDashboardTone.TEAL)
+        }
+        return PdfDashboardSection(
+            "建议与核查",
+            actionCards.chunked(2).map { PdfDashboardRow(it) },
+            sectionBody("7. 建议与核查")
+        )
     }
 
     private fun activityCard(): PdfDashboardCard {

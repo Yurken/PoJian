@@ -28,7 +28,8 @@ internal class ReportPdfDocumentLayout(
         pendingTitles.clear()
         commands = mutableListOf()
         page()
-        val hero = flow.text(document.title, width - padding * 2, 20f, true, gap = 8f, keep = true) +
+        val hero = listOf(PdfFlowPiece(8f, listOf(PdfDraw.Rect(0f, 0f, width - padding * 2, 3f, c.ink, 1.5f)), keepWithNext = true)) +
+            flow.text(document.title, width - padding * 2, 20f, true, gap = 8f, keep = true) +
             document.metadata.flatMap { flow.text(it, width - padding * 2, 8f, color = c.muted, gap = 3f, keep = true) } +
             flow.text("浏览目的：${document.purpose}", width - padding * 2, 9f, fill = c.subtle, gap = 0f)
         row(listOf(CardFlow(width, hero, emptyList())))
@@ -68,7 +69,14 @@ internal class ReportPdfDocumentLayout(
     }
 
     private fun sectionTitle(title: String) {
-        pendingTitles += flow.text(title, width, 13f, true, gap = 8f)
+        val raw = flow.text(title, width - 10f, 13f, true, gap = 8f)
+        pendingTitles += raw.mapIndexed { index, piece ->
+            val shifted = piece.commands.map { it.shift(9f, 0f) }
+            val decorated = if (index == 0) {
+                listOf(PdfDraw.Rect(0f, 2f, 3f, 13f, c.ink, 1.5f)) + shifted
+            } else shifted
+            piece.copy(commands = decorated)
+        }
     }
 
     private fun flushTitles() {
