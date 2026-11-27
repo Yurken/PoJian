@@ -86,4 +86,17 @@ class MonitorOverlayLayoutTest {
         assertEquals(full.substring(0, full.offsetByCodePoints(0, 160)) + "…", preview)
         assertEquals(161, preview.codePointCount(0, preview.length))
     }
+
+    @Test fun verdictPalettesDistinguishContradictedSupportedAndConcentration() {
+        val contradicted = findingCardPalette("contradicted", 50f)
+        val supported = findingCardPalette("supported", 50f)
+        val neutral = findingCardPalette("opinion", 50f)
+        val concentrated = findingCardPalette("concentration", 85f)
+        assertNotEquals(contradicted.accentColor, supported.accentColor)
+        assertNotEquals(contradicted.backgroundColor, neutral.backgroundColor)
+        assertNotEquals(concentrated.backgroundColor, neutral.backgroundColor)
+        assertEquals(neutral, findingCardPalette("concentration", Float.NaN))
+        assertNull(concentrationThemeOrDefault(Float.NaN))
+        assertNotNull(concentrationThemeOrDefault(0.75f))
+    }
 }

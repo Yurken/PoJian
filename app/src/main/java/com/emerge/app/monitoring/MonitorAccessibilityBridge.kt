@@ -7,10 +7,15 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Rect
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
@@ -20,6 +25,8 @@ import android.view.WindowManager
 import android.view.WindowInsets
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.animation.DecelerateInterpolator
+import android.view.animation.LinearInterpolator
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -33,7 +40,6 @@ import com.emerge.app.analysis.CognitiveAnalyzer
 import com.emerge.app.analysis.EventSemantics
 import com.emerge.app.data.BrowseEvent
 import com.emerge.app.ui.StatisticsPeriod
-import com.emerge.app.ui.computeCocoonTheme
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlin.math.abs
@@ -55,6 +61,8 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     private var rootView: FrameLayout? = null
     private var bubble: FrameLayout? = null
     private var bubbleValue: TextView? = null
+    private var bubbleDrawable: MonitorBubbleDrawable? = null
+    private var scanAnimator: ValueAnimator? = null
     private var bubbleAnchorY = dp(260)
     private var overlayPresentation = MonitorOverlayPresentation()
     private var panelFinding: MonitorFinding? = null
@@ -66,6 +74,11 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     private var expandDetail: Button? = null
     private var detailExpanded = false
     private var displayedFindingId: String? = null
+    private var concentrationCard: LinearLayout? = null
+    private var concentrationTrack: LinearLayout? = null
+    private var concentrationFill: View? = null
+    private var concentrationSpacer: View? = null
+    private var secondaryActionRow: LinearLayout? = null
     private val detailValues = mutableMapOf<String, TextView>()
     private val detailRows = mutableListOf<LinearLayout>()
     private val actions = mutableListOf<Button>()
@@ -366,8 +379,8 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     private fun dp(value: Int) = (value * service.resources.displayMetrics.density).roundToInt()
     private fun bubbleDiameter(): Int {
         val paint = bubbleValue?.paint ?: return dp(56)
-        return maxOf(dp(56), ceil(paint.measureText("100%")).toInt() + dp(24),
-            ceil(paint.fontMetrics.bottom - paint.fontMetrics.top).toInt() + dp(20))
+        return maxOf(dp(56), ceil(paint.measureText("100%")).toInt() + dp(28),
+            ceil(paint.fontMetrics.bottom - paint.fontMetrics.top).toInt() + dp(24))
     }
 
     private fun overlaySize(): Pair<Int, Int> {
@@ -397,11 +410,29 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             if (row.orientation != orientation) {
                 row.orientation = orientation
                 row.getChildAt(0).layoutParams = LinearLayout.LayoutParams(
-                    if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else dp(88), LinearLayout.LayoutParams.WRAP_CONTENT)
+                    if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else dp(84), LinearLayout.LayoutParams.WRAP_CONTENT)
                 row.getChildAt(1).layoutParams = LinearLayout.LayoutParams(
                     if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else 0, LinearLayout.LayoutParams.WRAP_CONTENT,
                     if (stacked) 0f else 1f).apply {
-                    if (stacked) topMargin = dp(4) else marginStart = dp(12)
+                    if (stacked) topMargin = dp(4) else marginStart = dp(10)
+                }
+            }
+        }
+        secondaryActionRow?.let { row ->
+            val targetOrientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+            if (row.orientation != targetOrientation && row.childCount >= 2) {
+                row.orientation = targetOrientation
+                row.getChildAt(0).layoutParams = LinearLayout.LayoutParams(
+                    if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else 0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    if (stacked) 0f else 1f
+                )
+                row.getChildAt(1).layoutParams = LinearLayout.LayoutParams(
+                    if (stacked) LinearLayout.LayoutParams.MATCH_PARENT else 0,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    if (stacked) 0f else 1f
+                ).apply {
+                    if (stacked) topMargin = dp(8) else marginStart = dp(8)
                 }
             }
         }
@@ -429,7 +460,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         detailExpanded = false
         panel?.apply {
             animate().cancel()
-            alpha = 1f; translationY = 0f; visibility = View.GONE
+            alpha = 1f; scaleX = 1f; scaleY = 1f; translationY = 0f; visibility = View.GONE
         }
         bubble?.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
         layoutOverlay()
@@ -440,13 +471,21 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         val textColor = Color.rgb(9, 9, 11)
         val mutedColor = Color.rgb(113, 113, 122)
         val borderColor = Color.rgb(228, 228, 231)
+        val panelBorderColor = Color.rgb(212, 212, 216)
         val secondaryColor = Color.rgb(244, 244, 245)
+        val surfaceMutedColor = Color.rgb(250, 250, 250)
+        val hairlineColor = Color.rgb(235, 236, 239)
+        val dangerTextColor = Color.rgb(185, 28, 28)
+        val dangerBgColor = Color.rgb(254, 242, 242)
+        val dangerBorderColor = Color.rgb(254, 202, 202)
         val view = FrameLayout(service)
+        val ringDrawable = MonitorBubbleDrawable(service.resources.displayMetrics.density)
+        bubbleDrawable = ringDrawable
         val ball = FrameLayout(service).apply {
             clipToOutline = true
             background = android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x1409090B),
-                ContextCompat.getDrawable(service, R.drawable.bg_monitor_bubble_v6),
+                ringDrawable,
                 ContextCompat.getDrawable(service, R.drawable.bg_monitor_bubble_v6))
             isFocusable = true
             accessibilityDelegate = object : View.AccessibilityDelegate() {
@@ -466,8 +505,8 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             }
         }
         val value = TextView(service).apply {
-            textSize = 15f; gravity = Gravity.CENTER
-            typeface = android.graphics.Typeface.create("monospace", android.graphics.Typeface.BOLD)
+            textSize = 14f; gravity = Gravity.CENTER
+            typeface = Typeface.create("monospace", Typeface.BOLD)
             fontFeatureSettings = "tnum"
             setSingleLine(true)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
@@ -475,23 +514,23 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         ball.addView(value, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         view.addView(ball, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.RIGHT))
         val box = LinearLayout(service).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(12), dp(16), dp(12))
+            orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(14), dp(14), dp(14))
         }
         val scroll = ScrollView(service).apply {
             visibility = View.GONE
             isFillViewport = false
             clipToOutline = true
             background = GradientDrawable().apply {
-                cornerRadius = dp(16).toFloat(); setColor(Color.WHITE); setStroke(dp(1), borderColor)
+                cornerRadius = dp(18).toFloat(); setColor(Color.WHITE); setStroke(dp(1) + (dp(1) / 2), panelBorderColor)
             }
             addView(box, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT))
         }
         val stackedFields = service.resources.configuration.fontScale > 1.3f
-        fun field(title: String, prominent: Boolean = false) {
+        fun createFieldRow(container: LinearLayout, title: String, prominent: Boolean = false, verticalPadDp: Int = 5) {
             val row = LinearLayout(service).apply {
                 orientation = if (stackedFields) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
-                gravity = Gravity.TOP
-                setPadding(0, dp(4), 0, dp(4))
+                gravity = if (prominent) Gravity.CENTER_VERTICAL else Gravity.TOP
+                setPadding(0, dp(verticalPadDp), 0, dp(verticalPadDp))
                 isScreenReaderFocusable = true
             }
             val caption = TextView(service).apply {
@@ -499,78 +538,196 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 setLineSpacing(dp(2).toFloat(), 1f)
             }
             row.addView(caption, LinearLayout.LayoutParams(
-                if (stackedFields) LinearLayout.LayoutParams.MATCH_PARENT else dp(88), LinearLayout.LayoutParams.WRAP_CONTENT))
+                if (stackedFields) LinearLayout.LayoutParams.MATCH_PARENT else dp(84), LinearLayout.LayoutParams.WRAP_CONTENT))
             val valueView = TextView(service).apply {
-                textSize = if (prominent) 20f else 14f
+                textSize = if (prominent) 22f else 13.5f
                 setTextColor(textColor)
-                typeface = android.graphics.Typeface.create(if (prominent) "monospace" else "sans-serif-medium",
-                    android.graphics.Typeface.NORMAL)
+                typeface = Typeface.create(if (prominent) "monospace" else "sans-serif-medium",
+                    if (prominent) Typeface.BOLD else Typeface.NORMAL)
                 fontFeatureSettings = "tnum"
                 setLineSpacing(dp(3).toFloat(), 1f)
             }
             row.addView(valueView, LinearLayout.LayoutParams(
                 if (stackedFields) LinearLayout.LayoutParams.MATCH_PARENT else 0, LinearLayout.LayoutParams.WRAP_CONTENT,
                 if (stackedFields) 0f else 1f).apply {
-                if (stackedFields) topMargin = dp(4) else marginStart = dp(12)
+                if (stackedFields) topMargin = dp(4) else marginStart = dp(10)
             })
             detailValues[title] = valueView
             detailRows += row
-            box.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            container.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         }
-        field("当前应用")
-        field("观点集中度 · 近7天", prominent = true)
-        field("当前话题")
-        field("重复依据")
-        field("内容情绪")
-        box.addView(View(service).apply { setBackgroundColor(borderColor) },
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)).apply {
-                topMargin = dp(8); bottomMargin = dp(8)
-            })
+        val heroCard = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat(); setColor(secondaryColor); setStroke(dp(1), borderColor)
+            }
+        }
+        createFieldRow(heroCard, "观点集中度 · 近7天", prominent = true, verticalPadDp = 0)
+        val track = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            clipToOutline = true
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat(); setColor(hairlineColor)
+            }
+        }
+        val fill = View(service).apply {
+            background = GradientDrawable().apply {
+                cornerRadius = dp(99).toFloat(); setColor(mutedColor)
+            }
+        }
+        val spacer = View(service)
+        track.addView(fill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0f))
+        track.addView(spacer, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
+        heroCard.addView(track, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(4)).apply {
+            topMargin = dp(8)
+        })
+        concentrationCard = heroCard
+        concentrationTrack = track
+        concentrationFill = fill
+        concentrationSpacer = spacer
+        box.addView(heroCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val metricsCard = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat(); setColor(surfaceMutedColor); setStroke(dp(1), hairlineColor)
+            }
+        }
+        fun addMetricDivider() {
+            metricsCard.addView(View(service).apply { setBackgroundColor(hairlineColor) },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, maxOf(1, dp(1) / 2)).apply {
+                    topMargin = dp(2); bottomMargin = dp(2)
+                })
+        }
+        createFieldRow(metricsCard, "当前应用", verticalPadDp = 5)
+        addMetricDivider()
+        createFieldRow(metricsCard, "当前话题", verticalPadDp = 5)
+        addMetricDivider()
+        createFieldRow(metricsCard, "重复依据", verticalPadDp = 5)
+        addMetricDivider()
+        createFieldRow(metricsCard, "内容情绪", verticalPadDp = 5)
+        box.addView(metricsCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+
         val label = TextView(service).apply {
             visibility = View.GONE
-            textSize = 14f; setTextColor(textColor); fontFeatureSettings = "tnum"
+            textSize = 13.5f; setTextColor(textColor); fontFeatureSettings = "tnum"
             setPadding(dp(12), dp(10), dp(12), dp(10))
             setLineSpacing(dp(4).toFloat(), 1f)
-            background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(secondaryColor) }
+            background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat(); setColor(secondaryColor); setStroke(dp(1), borderColor)
+            }
         }
-        box.addView(label, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
-        fun button(title: String, primary: Boolean = false, panelAction: Boolean = true, action: () -> Unit): Button {
+        box.addView(label, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dp(8)
+        })
+        fun buildButton(
+            title: String,
+            bgColor: Int,
+            fgColor: Int,
+            strokeColor: Int? = null,
+            rippleArgb: Int = 0x1409090B,
+            minHeightDp: Int = 44,
+            textSizeSp: Float = 13.5f,
+            panelAction: Boolean = true,
+            action: () -> Unit
+        ): Button {
             val button = Button(service).apply {
-                text = title; textSize = 14f; minHeight = dp(48); isAllCaps = false
-                typeface = android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL)
-                setTextColor(if (primary) Color.WHITE else textColor)
-                setPadding(dp(16), dp(12), dp(16), dp(12))
+                text = title; textSize = textSizeSp; minHeight = dp(minHeightDp); minWidth = 0; isAllCaps = false
+                typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                setTextColor(fgColor)
+                setPadding(dp(12), dp(8), dp(12), dp(8))
                 backgroundTintList = null; stateListAnimator = null; elevation = 0f
-                val fill = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat(); setColor(if (primary) textColor else secondaryColor)
+                val fillDrawable = GradientDrawable().apply {
+                    cornerRadius = dp(11).toFloat(); setColor(bgColor)
+                    if (strokeColor != null) setStroke(dp(1), strokeColor)
                 }
-                val mask = GradientDrawable().apply { cornerRadius = dp(12).toFloat(); setColor(Color.WHITE) }
+                val mask = GradientDrawable().apply { cornerRadius = dp(11).toFloat(); setColor(Color.WHITE) }
                 background = android.graphics.drawable.RippleDrawable(
-                    android.content.res.ColorStateList.valueOf(if (primary) 0x22FFFFFF else 0x1409090B), fill, mask)
+                    android.content.res.ColorStateList.valueOf(rippleArgb), fillDrawable, mask)
                 setOnClickListener { action() }
             }
             if (panelAction) actions += button
-            box.addView(button, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
             return button
         }
-        val detailToggle = button("展开", panelAction = false) {
+        val detailToggle = buildButton(
+            title = "展开",
+            bgColor = secondaryColor,
+            fgColor = mutedColor,
+            strokeColor = borderColor,
+            minHeightDp = 40,
+            textSizeSp = 12.5f,
+            panelAction = false
+        ) {
             detailExpanded = !detailExpanded
             if (detailExpanded) {
                 closePanel?.cancel()
                 panelAutomatic = false
                 actions.forEach { it.visibility = View.VISIBLE }
+                secondaryActionRow?.visibility = View.VISIBLE
             }
             renderOverlay()
         }.apply { visibility = View.GONE }
-        button("核查当前内容", primary = true) {
+        box.addView(detailToggle, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(6) })
+
+        val primaryBtn = buildButton(
+            title = "核查当前内容",
+            bgColor = textColor,
+            fgColor = Color.WHITE,
+            rippleArgb = 0x22FFFFFF,
+            minHeightDp = 46,
+            textSizeSp = 14f
+        ) {
             monitor.checkCurrent()
         }
-        button("查看核查记录 →") {
+        box.addView(primaryBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10) })
+
+        val secRow = LinearLayout(service).apply {
+            orientation = if (stackedFields) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
+        }
+        val historyBtn = buildButton(
+            title = "查看核查记录 →",
+            bgColor = secondaryColor,
+            fgColor = textColor,
+            strokeColor = borderColor,
+            minHeightDp = 44,
+            textSizeSp = 13f
+        ) {
             service.startActivity(Intent(service, MainActivity::class.java).putExtra("monitor_discover", true)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)); collapsePanel()
         }
-        button("暂停记录") { app.captureSettings.setEnabled(false); app.audioCoordinator.stopAll(); hide() }
+        val pauseBtn = buildButton(
+            title = "暂停记录",
+            bgColor = dangerBgColor,
+            fgColor = dangerTextColor,
+            strokeColor = dangerBorderColor,
+            rippleArgb = 0x1ADC2626,
+            minHeightDp = 44,
+            textSizeSp = 13f
+        ) {
+            app.captureSettings.setEnabled(false); app.audioCoordinator.stopAll(); hide()
+        }
+        secRow.addView(historyBtn, LinearLayout.LayoutParams(
+            if (stackedFields) LinearLayout.LayoutParams.MATCH_PARENT else 0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            if (stackedFields) 0f else 1f
+        ))
+        secRow.addView(pauseBtn, LinearLayout.LayoutParams(
+            if (stackedFields) LinearLayout.LayoutParams.MATCH_PARENT else 0,
+            LinearLayout.LayoutParams.WRAP_CONTENT,
+            if (stackedFields) 0f else 1f
+        ).apply {
+            if (stackedFields) topMargin = dp(8) else marginStart = dp(8)
+        })
+        secondaryActionRow = secRow
+        box.addView(secRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
+            LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+
         view.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT))
         var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f; var moved = false
@@ -587,6 +744,10 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                     startX = position.x + ball.left; startY = bubbleAnchorY
                     touchX = event.rawX; touchY = event.rawY; moved = false
                     ball.drawableHotspotChanged(event.x, event.y); ball.isPressed = true
+                    if (ValueAnimator.areAnimatorsEnabled()) {
+                        ball.animate().cancel()
+                        ball.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+                    }
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
@@ -604,10 +765,21 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 MotionEvent.ACTION_UP -> {
                     ball.isPressed = false
                     dragging = false
+                    if (ValueAnimator.areAnimatorsEnabled()) {
+                        ball.animate().cancel()
+                        ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
                     if (!moved) ball.performClick() else layoutOverlay()
                     true
                 }
-                MotionEvent.ACTION_CANCEL -> { ball.isPressed = false; dragging = false; layoutOverlay(); true }
+                MotionEvent.ACTION_CANCEL -> {
+                    ball.isPressed = false; dragging = false
+                    if (ValueAnimator.areAnimatorsEnabled()) {
+                        ball.animate().cancel()
+                        ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
+                    }
+                    layoutOverlay(); true
+                }
                 else -> false
             }
         }
@@ -626,15 +798,43 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             .getOrDefault(packageName)
     }
 
+    private fun updateBubbleScanAnimation(busy: Boolean) {
+        val drawable = bubbleDrawable ?: return
+        if (busy && ValueAnimator.areAnimatorsEnabled()) {
+            if (scanAnimator == null) {
+                scanAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
+                    duration = 1200L
+                    repeatCount = ValueAnimator.INFINITE
+                    interpolator = LinearInterpolator()
+                    addUpdateListener { anim ->
+                        drawable.scanAngle = anim.animatedValue as Float
+                    }
+                    start()
+                }
+            }
+        } else {
+            scanAnimator?.cancel()
+            scanAnimator = null
+            drawable.scanAngle = 0f
+        }
+    }
+
     private fun renderOverlay() {
         val share = overlayPresentation.concentration
+        val theme = concentrationThemeOrDefault(share)
         val value = share?.let { String.format(java.util.Locale.CHINA, "%.0f%%", it * 100) } ?: "—"
-        val accent = share?.let { computeCocoonTheme(it * 100).colorArgb } ?: Color.rgb(161, 161, 170)
+        val accent = theme?.colorArgb ?: Color.rgb(161, 161, 170)
+        val state = monitor.state.value
         bubbleValue?.text = value
         bubbleValue?.setTextColor(accent)
+        bubbleDrawable?.update(share, accent, state.busy)
+        updateBubbleScanAnimation(state.busy)
         bubble?.contentDescription = "观点集中度，近7天，$value"
-        val state = monitor.state.value
-        actions.firstOrNull()?.apply { isEnabled = !state.busy; text = if (state.busy) "核查中" else "核查当前内容" }
+        actions.firstOrNull()?.apply {
+            isEnabled = !state.busy
+            alpha = if (state.busy) 0.58f else 1f
+            text = if (state.busy) "核查中" else "核查当前内容"
+        }
         if (panel?.visibility != View.VISIBLE) return
         val current = overlayPresentation.current(state.currentPackage, state.screenText)
         val currentFindings = state.findings.filter { it.contextToken.isNotBlank() && it.contextToken == state.contextToken }
@@ -645,13 +845,46 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         }
         val topic = current?.topic ?: finding?.topic?.takeIf { it.isNotBlank() } ?: "—"
         detailValues["当前应用"]?.text = appLabel(state.currentPackage)
-        detailValues["观点集中度 · 近7天"]?.text = value
+        detailValues["观点集中度 · 近7天"]?.apply {
+            text = value
+            setTextColor(accent)
+        }
+        (concentrationCard?.background as? GradientDrawable)?.apply {
+            setColor(theme?.backgroundArgb ?: Color.rgb(244, 244, 245))
+            setStroke(dp(1), theme?.borderArgb ?: Color.rgb(228, 228, 231))
+        }
+        val clampedShare = share?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
+        if (clampedShare == null) {
+            concentrationTrack?.visibility = View.GONE
+        } else {
+            concentrationTrack?.visibility = View.VISIBLE
+            (concentrationFill?.background as? GradientDrawable)?.setColor(accent)
+            val fillWeight = clampedShare.coerceAtLeast(0.02f)
+            concentrationFill?.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, fillWeight)
+            concentrationSpacer?.layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, (1f - fillWeight).coerceAtLeast(0f))
+        }
         detailValues["当前话题"]?.text = topic
         detailValues["重复依据"]?.text = current?.repeatedMaterials?.let { "$it 条" } ?: "—"
         detailValues["内容情绪"]?.text = current?.emotions?.takeIf { it.isNotEmpty() }?.joinToString(" · ") ?: "—"
         detail?.visibility = if (finding == null) View.GONE else View.VISIBLE
         val findingText = monitorOverlayFindingText(finding, detailExpanded)
-        detail?.text = findingText.text
+        val palette = findingCardPalette(finding?.verdict, share?.let { it * 100f })
+        detail?.apply {
+            (background as? GradientDrawable)?.apply {
+                setColor(palette.backgroundColor)
+                setStroke(dp(1), palette.borderColor)
+            }
+            val raw = findingText.text
+            val firstBreak = raw.indexOf('\n')
+            if (firstBreak > 0) {
+                text = SpannableString(raw).apply {
+                    setSpan(ForegroundColorSpan(palette.accentColor), 0, firstBreak, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    setSpan(StyleSpan(Typeface.BOLD), 0, firstBreak, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            } else {
+                text = raw
+            }
+        }
         expandDetail?.apply {
             text = if (detailExpanded) "收起" else "展开"
             visibility = if (findingText.expandable) View.VISIBLE else View.GONE
@@ -665,6 +898,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         panelFinding = finding
         panelAutomatic = automatic
         actions.forEach { it.visibility = if (automatic) View.GONE else View.VISIBLE }
+        secondaryActionRow?.visibility = if (automatic) View.GONE else View.VISIBLE
         panel?.visibility = View.VISIBLE
         panel?.scrollTo(0, 0)
         renderOverlay()
@@ -672,7 +906,11 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         if (opening && ValueAnimator.areAnimatorsEnabled()) panel?.apply {
             animate().cancel()
             alpha = 0f
-            animate().alpha(1f).setDuration(160L).start()
+            scaleX = 0.94f
+            scaleY = 0.94f
+            translationY = dp(6).toFloat()
+            animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(180L).setInterpolator(DecelerateInterpolator()).start()
         }
         closePanel?.cancel()
         if (automatic) closePanel = scope.launch {
@@ -681,9 +919,13 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         }
     }
     private fun hide() {
+        scanAnimator?.cancel(); scanAnimator = null
+        bubble?.animate()?.cancel()
         panel?.animate()?.cancel()
         closePanel?.cancel(); rootView?.let { runCatching { manager.removeView(it) } }
-        rootView = null; bubble = null; bubbleValue = null; panel = null; detail = null
+        rootView = null; bubble = null; bubbleValue = null; bubbleDrawable = null
+        panel = null; detail = null; concentrationCard = null; concentrationTrack = null
+        concentrationFill = null; concentrationSpacer = null; secondaryActionRow = null
         expandDetail = null; detailExpanded = false; displayedFindingId = null
         panelFinding = null; dragging = false; actions.clear(); detailValues.clear(); detailRows.clear()
     }
