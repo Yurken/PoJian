@@ -1,5 +1,6 @@
 package com.emerge.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -61,28 +62,57 @@ internal fun InformationSupplementPanel(spots: List<com.emerge.app.analysis.Sema
     if (spots.isEmpty()) return
     val context = androidx.compose.ui.platform.LocalContext.current
     Column(Modifier.fillMaxWidth().testTag("information-blind-spots"), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("信息覆盖盲区提示", style = MaterialTheme.typography.titleMedium)
+        Text(
+            text = "信息覆盖盲区提示",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = Ink,
+            modifier = Modifier.semantics { heading() }
+        )
         spots.take(4).forEach { spot ->
             var query by androidx.compose.runtime.saveable.rememberSaveable(spot) { mutableStateOf(spot.sanitizedQuery) }
             var error by remember(spot) { mutableStateOf(false) }
             WhiteCard {
-                Text(spot.dimension, style = MaterialTheme.typography.labelLarge)
-                Text(spot.gapTip, style = MaterialTheme.typography.bodyMedium)
-                androidx.compose.material3.OutlinedTextField(query, onValueChange = { query = it.take(200); error = false },
-                    label = { Text("检索词") }, modifier = Modifier.fillMaxWidth(), maxLines = 3)
-                PojianSecondaryButton(onClick = {
-                    val sanitized = com.emerge.app.capture.PagePrivacyGuard.sanitizeForCloud(query).first.trim()
-                    query = sanitized
-                    val intent = android.content.Intent(android.content.Intent.ACTION_WEB_SEARCH)
-                        .putExtra(android.app.SearchManager.QUERY, sanitized)
-                    error = try {
-                        context.startActivity(intent)
-                        android.widget.Toast.makeText(context, "已使用脱敏检索词", android.widget.Toast.LENGTH_SHORT).show()
-                        false
-                    } catch (_: android.content.ActivityNotFoundException) { true }
-                    catch (_: SecurityException) { true }
-                }, enabled = query.isNotBlank(), modifier = Modifier.fillMaxWidth()) { Text("检索补充资料") }
-                if (error) Text("未找到可用的搜索应用", color = MaterialTheme.colorScheme.error)
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = DesignTokens.Blue.copy(alpha = 0.08f),
+                    border = BorderStroke(1.dp, DesignTokens.Blue.copy(alpha = 0.22f))
+                ) {
+                    Text(
+                        text = spot.dimension,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = DesignTokens.Blue
+                    )
+                }
+                Text(spot.gapTip, style = MaterialTheme.typography.bodyMedium, color = Ink)
+                androidx.compose.material3.OutlinedTextField(
+                    value = query,
+                    onValueChange = { query = it.take(200); error = false },
+                    label = { Text("检索词") },
+                    shape = DesignTokens.InnerShape,
+                    modifier = Modifier.fillMaxWidth(),
+                    maxLines = 3
+                )
+                PojianSecondaryButton(
+                    onClick = {
+                        val sanitized = com.emerge.app.capture.PagePrivacyGuard.sanitizeForCloud(query).first.trim()
+                        query = sanitized
+                        val intent = android.content.Intent(android.content.Intent.ACTION_WEB_SEARCH)
+                            .putExtra(android.app.SearchManager.QUERY, sanitized)
+                        error = try {
+                            context.startActivity(intent)
+                            android.widget.Toast.makeText(context, "已使用脱敏检索词", android.widget.Toast.LENGTH_SHORT).show()
+                            false
+                        } catch (_: android.content.ActivityNotFoundException) { true }
+                        catch (_: SecurityException) { true }
+                    },
+                    enabled = query.isNotBlank(),
+                    modifier = Modifier.fillMaxWidth(),
+                    border = BorderStroke(1.dp, DesignTokens.Border)
+                ) { Text("检索补充资料") }
+                if (error) Text("未找到可用的搜索应用", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
             }
         }
     }

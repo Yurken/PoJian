@@ -39,8 +39,6 @@ h1 small { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 
   border-radius: 6px; padding: 3px 12px; font-size: 12px; cursor: pointer;
 }
 .btn:hover { border-color: var(--accent); color: var(--accent); }
-#securityPanel .btn { appearance: none; white-space: normal; line-height: 1.5; margin: 6px 4px 0 0; }
-#securityPanel .btn[aria-pressed="true"] { border-color: var(--err); color: var(--err); }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
 .dot.on { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
 .dot.err { background: var(--err); }
@@ -64,6 +62,11 @@ h1 small { color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 
 .panel {
   background: var(--panel); border: 1px solid var(--border);
   border-radius: 10px; padding: 16px 18px; margin-bottom: 16px;
+  transition: border-color 0.25s, box-shadow 0.25s;
+}
+.panel.panel-alert {
+  border-color: var(--err);
+  box-shadow: 0 0 0 1px rgba(248, 81, 73, 0.35), 0 0 20px rgba(248, 81, 73, 0.14);
 }
 .panel h2 { font-size: 15px; font-weight: 600; margin-bottom: 12px; color: var(--text); }
 .panel h2 + h2, .panel .subhead { margin-top: 20px; }
@@ -119,6 +122,7 @@ td.path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size
   background: var(--panel-2); border: 1px solid var(--border);
 }
 .sec-state-visual .ver-badge.ok { border-color: var(--ok); color: var(--ok); }
+.sec-state-visual .ver-badge.err { border-color: var(--err); color: var(--err); }
 .sec-state-visual .hash-preview { color: var(--muted); font-size: 12px; word-break: break-all; }
 .sec-state-visual .arrow { color: var(--muted); font-size: 16px; }
 .sec-attacks { display: flex; gap: 10px; flex-wrap: wrap; }
@@ -154,6 +158,10 @@ td.path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size
   border-radius: 6px; font-size: 12.5px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   background: var(--panel-2);
+}
+.sec-timeline .tl-entry.tl-err {
+  background: rgba(248, 81, 73, 0.1);
+  border: 1px solid rgba(248, 81, 73, 0.28);
 }
 .sec-timeline .tl-entry .tl-time { color: var(--muted); white-space: nowrap; }
 .sec-timeline .tl-entry .tl-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
@@ -538,22 +546,24 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: cent
   function render(data) {
     var svc = data.service, st = svc.stats, cfg = data.settings || {};
     var security = data.security;
-    document.getElementById("securityPanel").hidden = !security;
+    var secPanel = document.getElementById("securityPanel");
+    secPanel.hidden = !security;
     if (security) {
       // Protocol badge
       document.getElementById("secProtocol").textContent = "🔐 " + security.protocol;
       // State chain visual
       var hashPreview = security.current_state_hash ? security.current_state_hash.slice(0, 12) + "…" : "—";
       var measPreview = security.code_measurement_hash ? security.code_measurement_hash.slice(0, 12) + "…" : "—";
-      var stateOk = !security.simulate_tamper_attack && !security.simulate_rollback_attack;
+      var underAttack = Boolean(security.simulate_tamper_attack || security.simulate_rollback_attack);
+      secPanel.classList.toggle("panel-alert", underAttack);
       document.getElementById("secStateVisual").innerHTML =
-        '<span class="ver-badge' + (stateOk ? " ok" : "") + '">v' + esc(String(security.current_version)) + '</span>' +
+        '<span class="ver-badge ' + (underAttack ? "err" : "ok") + '">v' + esc(String(security.current_version)) + '</span>' +
         '<span class="arrow">→</span>' +
         '<span class="hash-preview" title="' + esc(security.current_state_hash || "") + '">' + esc(hashPreview) + '</span>' +
-        '<span class="ver-badge" title="' + esc(security.code_measurement_hash || "") + '">度量 ' + esc(measPreview) + '</span>';
+        '<span class="ver-badge' + (security.simulate_tamper_attack ? " err" : "") + '" title="' + esc(security.code_measurement_hash || "") + '">度量 ' + esc(measPreview) + '</span>';
       // Attack alert banner
       var alertEl = document.getElementById("securityAlert");
-      if (security.simulate_tamper_attack || security.simulate_rollback_attack) {
+      if (underAttack) {
         var msgs = [];
         if (security.simulate_tamper_attack) msgs.push("CODE_MEASUREMENT_MISMATCH");
         if (security.simulate_rollback_attack) msgs.push("STATE_ROLLBACK_DETECTED");
@@ -567,14 +577,14 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: cent
       document.getElementById("simulateRollback").disabled = !security.debug_enabled;
       document.getElementById("simulateTamper").setAttribute("aria-pressed", String(security.simulate_tamper_attack));
       document.getElementById("simulateRollback").setAttribute("aria-pressed", String(security.simulate_rollback_attack));
-      // Audit log timeline
+      // Audit log timeline (newest events are at index 0)
       var logTypeColor = { "ANALYSIS_COMPLETED": "ok", "APPLICATION_SIGNATURE": "ok", "CIPHER_INGRESS": "ok",
         "ANALYSIS_FAILED": "err", "GCM_AUTH_FAILED": "err", "STATE_ROLLBACK_DETECTED": "err",
         "PAYLOAD_INVALID": "err", "RESULT_TOO_LARGE": "err" };
-      var logs = (security.logs || []).slice(-30);
+      var logs = (security.logs || []).slice(0, 30);
       document.getElementById("securityLogs").innerHTML = logs.map(function (entry) {
         var cls = logTypeColor[entry.type] || "warn";
-        return '<div class="tl-entry">' +
+        return '<div class="tl-entry' + (cls === "err" ? " tl-err" : "") + '">' +
           '<span class="tl-time">' + fmtTime(entry.time / 1000) + '</span>' +
           '<span class="tl-dot ' + cls + '"></span>' +
           '<span class="tl-type">' + esc(entry.type) + '</span>' +
@@ -619,7 +629,7 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: cent
       '<div class="card"><div class="label">错误率</div><div class="value">' + esc(errorRate) + '</div><div class="sub">4xx / 5xx 共 ' + errors + " 次</div></div>" +
       budgetHtml;
 
-    var names = { "/analyze": "文字分析 /analyze", "/monitor": "实时监测 /monitor", "/health": "健康检查 /health", "/capabilities": "能力查询 /capabilities", "/status": "状态接口 /status", "/admin": "本状态页 /admin", "/admin/login": "管理台登录 /admin/login", "/admin/logout": "退出登录 /admin/logout", "/config/update": "配置更新 /config/update", "/config/test": "连通性测试 /config/test", "/config/profile/save": "保存配置 /config/profile/save", "/config/profile/apply": "应用配置 /config/profile/apply", "/config/profile/delete": "删除配置 /config/profile/delete" };
+    var names = { "/api/v1/attestation": "可信验签 /api/v1/attestation", "/api/v1/analyze": "密文分析 /api/v1/analyze", "/api/v1/health": "安全状态 /api/v1/health", "/admin/debug/status": "审计状态 /admin/debug/status", "/admin/debug/toggle-tamper": "模拟篡改 /admin/debug/toggle-tamper", "/admin/debug/toggle-rollback": "模拟回滚 /admin/debug/toggle-rollback", "/information-supplement": "盲区检索 /information-supplement", "/capture-cleanup": "文本清洗 /capture-cleanup", "/analyze": "文字分析 /analyze", "/monitor": "实时监测 /monitor", "/health": "健康检查 /health", "/capabilities": "能力查询 /capabilities", "/status": "状态接口 /status", "/admin": "本状态页 /admin", "/admin/login": "管理台登录 /admin/login", "/admin/logout": "退出登录 /admin/logout", "/config/update": "配置更新 /config/update", "/config/test": "连通性测试 /config/test", "/config/profile/save": "保存配置 /config/profile/save", "/config/profile/apply": "应用配置 /config/profile/apply", "/config/profile/delete": "删除配置 /config/profile/delete" };
     var rows = Object.keys(st.endpoints).sort(function (a, b) { return st.endpoints[b].count - st.endpoints[a].count; })
       .map(function (path) {
         var e = st.endpoints[path];

@@ -1,16 +1,20 @@
 package com.emerge.app.ui
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.emerge.app.analysis.CognitiveReport
 import com.emerge.app.analysis.EventSemantics
@@ -52,46 +56,129 @@ internal fun SwissArgumentDetailSheet(selection: SwissArgumentSelection, events:
             onDismiss = { sourceId = null }, onRelated = { sourceId = it.id })
         return
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = PageBackground,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ) {
         LazyColumn(state = listState, modifier = Modifier.fillMaxWidth().testTag("swiss-argument-detail"),
             contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             item("header") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(selection.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                    PojianIconButton(onDismiss, Modifier.testTag("argument-detail-close")) { Icon(Icons.Outlined.Close, "关闭") }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = selection.title,
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Ink
+                        )
+                        PojianIconButton(onDismiss, Modifier.testTag("argument-detail-close")) { Icon(Icons.Outlined.Close, "关闭") }
+                    }
+                    if (selection.conditions.isNotBlank()) {
+                        Text(selection.conditions, style = MaterialTheme.typography.bodySmall, color = Muted)
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = DesignTokens.Ink.copy(alpha = 0.06f)
+                    ) {
+                        Text(
+                            text = "${selection.details.workCount} 篇",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Medium,
+                            color = Muted
+                        )
+                    }
                 }
-                if (selection.conditions.isNotBlank()) Text(selection.conditions, style = MaterialTheme.typography.bodySmall, color = Muted)
-                Text("${selection.details.workCount} 篇", style = MaterialTheme.typography.labelMedium, color = Muted)
             }
-            item("evidence-header") { Text("核心依据与历史对照", style = MaterialTheme.typography.titleSmall) }
+            item("evidence-header") {
+                Text(
+                    text = "核心依据与历史对照",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Ink
+                )
+            }
             secureResults.forEachIndexed { index, result ->
                 if (result.emotionalGuidance.isOverExtrapolation) item("guidance-$index") {
                     GuidanceEvidenceCard(result.emotionalGuidance)
                 }
                 result.facts.mapNotNull { it.matchedSourceNote }.distinct().forEachIndexed { noteIndex, note ->
-                    item("source-note-$index-$noteIndex") { Text(note, color = DesignTokens.Amber,
-                        style = MaterialTheme.typography.labelMedium) }
+                    item("source-note-$index-$noteIndex") {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFFFFFBEB),
+                            border = BorderStroke(1.dp, Color(0xFFFDE68A))
+                        ) {
+                            Text(
+                                text = note,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                color = Color(0xFFB45309),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
                 }
             }
             if (evidence.isEmpty()) item("no-evidence") { Text("暂无依据", color = Muted) }
             evidence.forEachIndexed { index, fragment ->
                 item("evidence-$index") {
-                    HorizontalDivider()
-                    if (fragment.label.isNotBlank()) Text(fragment.label, style = MaterialTheme.typography.labelSmall, color = Muted)
-                    Text(fragment.text, style = MaterialTheme.typography.bodyMedium)
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = Color.White,
+                        border = BorderStroke(1.dp, DesignTokens.Border)
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (fragment.label.isNotBlank()) {
+                                Surface(
+                                    shape = RoundedCornerShape(5.dp),
+                                    color = Color(0xFFF4F4F5)
+                                ) {
+                                    Text(
+                                        text = fragment.label,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = Muted
+                                    )
+                                }
+                            }
+                            Text(fragment.text, style = MaterialTheme.typography.bodyMedium, color = Ink)
+                        }
+                    }
                 }
                 items(fragment.eventIds, key = { "evidence-$index-source-$it" }) { id ->
                     PojianTextButton({ sourceId = id }, Modifier.testTag("argument-evidence-$index-source-$id")) { Text("原文 #$id") }
                 }
                 items(fragment.historyMatches.distinct(), key = { "evidence-$index-history-${it.eventId}-${it.quote}" }) { match ->
-                    Column {
-                        Text(match.quote, style = MaterialTheme.typography.bodySmall, color = Muted)
-                        PojianTextButton({ sourceId = match.eventId }, Modifier.testTag("argument-history-${match.eventId}")) { Text("历史记录 #${match.eventId}") }
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFFAFAFA),
+                        border = BorderStroke(1.dp, DesignTokens.Border)
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(match.quote, style = MaterialTheme.typography.bodySmall, color = Muted)
+                            PojianTextButton({ sourceId = match.eventId }, Modifier.testTag("argument-history-${match.eventId}")) { Text("历史记录 #${match.eventId}") }
+                        }
                     }
                 }
             }
-            item("sources-header") { Text("原文", style = MaterialTheme.typography.titleSmall) }
+            item("sources-header") {
+                Text(
+                    text = "原文",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Ink
+                )
+            }
             items(sources, key = { "source-${it.id}" }) { event ->
                 SwissCard(onClick = { sourceId = event.id }, modifier = Modifier.testTag("argument-source-${event.id}")) {
                     Text(appNames[event.packageName] ?: swissKnownApps[event.packageName] ?: event.packageName,
