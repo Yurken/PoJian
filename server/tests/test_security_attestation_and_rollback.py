@@ -169,6 +169,57 @@ class SecurityTests(unittest.TestCase):
             peer = Peer(self.gateway, client)
             self.assertEqual(self.gateway.analyze(peer.encrypt().model_dump())[1]["new_state_version"], 1)
 
+    def test_different_clients_analyze_concurrently_while_same_client_serializes(self):
+        import asyncio
+        entered_first = threading.Event()
+        release_first = threading.Event()
+        entered_second = threading.Event()
+
+        class SlowClientEngine(FakeEngine):
+            async def analyze(self, source):
+                if source.work_id == "slow-1":
+                    entered_first.set()
+                    while not release_first.is_set():
+                        await asyncio.sleep(0.01)
+                else:
+                    entered_second.set()
+                return validated_result(source, model_result(), 1)
+
+        self.gateway.engine_factory = SlowClientEngine
+        peer1 = Peer(self.gateway, "1"*32)
+        peer2 = Peer(self.gateway, "2"*32)
+
+        def encrypt_work(peer, wid):
+            p = PlainAnalyzePayload(work_id=wid, title="招聘", platform="平台", author="", clean_text=TEXT, dwell_seconds=10)
+            req = EncryptedAnalyzeRequest(session_id=peer.quote.session_id, client_id=peer.request.client_id,
+                request_id=os.urandom(16).hex(), client_ephemeral_pubkey=peer.request.client_ephemeral_pubkey,
+                iv_base64=b64(os.urandom(12)), ciphertext_base64=b64(b"0"*20),
+                expected_state_version=0, expected_state_hash="0"*64)
+            req.ciphertext_base64 = b64(AESGCM(peer.request_key).encrypt(unb64(req.iv_base64), p.model_dump_json().encode(), request_aad(req)))
+            return req
+
+        req1 = encrypt_work(peer1, "slow-1")
+        req2 = encrypt_work(peer2, "fast-2")
+        peer1_same = Peer(self.gateway, "1"*32)
+        req1_dup = encrypt_work(peer1_same, "dup-1")
+
+        out1 = {}
+        t1 = threading.Thread(target=lambda: out1.update(res=self.gateway.analyze(req1.model_dump())))
+        t1.start()
+        self.assertTrue(entered_first.wait(timeout=3))
+        try:
+            # Same client_id is rejected with 429 while in flight.
+            self.assertEqual(self.gateway.analyze(req1_dup.model_dump())[0], 429)
+            # Different client_id completes without waiting on peer1.
+            status2, reply2 = self.gateway.analyze(req2.model_dump())
+            self.assertEqual(status2, 200)
+            self.assertTrue(entered_second.is_set())
+            self.assertEqual(peer2.decrypt(req2, reply2)["work_id"], "fast-2")
+        finally:
+            release_first.set()
+            t1.join(timeout=5)
+        self.assertEqual(out1["res"][0], 200)
+
     def test_session_binding_expiry_capacity_and_request_id_conflict(self):
         peer = Peer(self.gateway)
         req = peer.encrypt()

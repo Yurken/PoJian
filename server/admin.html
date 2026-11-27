@@ -101,6 +101,67 @@ td.path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size
 .hist-col i.err { background: var(--err); }
 .hist-col span { font-size: 10px; color: var(--muted); white-space: nowrap; }
 .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; }
+.security-overview { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+.sec-chain { flex: 1; min-width: 260px; }
+.sec-protocol {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  background: rgba(79, 154, 255, 0.1); border: 1px solid rgba(79, 154, 255, 0.3); color: var(--accent);
+  margin-bottom: 12px;
+}
+.sec-state-visual {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+}
+.sec-state-visual .ver-badge {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 4px 12px; border-radius: 6px;
+  background: var(--panel-2); border: 1px solid var(--border);
+}
+.sec-state-visual .ver-badge.ok { border-color: var(--ok); color: var(--ok); }
+.sec-state-visual .hash-preview { color: var(--muted); font-size: 12px; word-break: break-all; }
+.sec-state-visual .arrow { color: var(--muted); font-size: 16px; }
+.sec-attacks { display: flex; gap: 10px; flex-wrap: wrap; }
+.sec-attack-btn {
+  appearance: none; display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 14px 20px; border-radius: 10px; cursor: pointer; min-width: 120px;
+  background: var(--panel-2); border: 1px solid var(--border); color: var(--text);
+  transition: border-color 0.2s, box-shadow 0.2s;
+}
+.sec-attack-btn:hover { border-color: var(--accent); }
+.sec-attack-btn[aria-pressed="true"] {
+  border-color: var(--err); box-shadow: 0 0 12px rgba(248, 81, 73, 0.25);
+}
+.sec-attack-btn[aria-pressed="true"] .sec-icon { color: var(--err); }
+.sec-attack-btn .sec-icon { font-size: 22px; }
+.sec-attack-btn .sec-label { font-size: 12px; white-space: nowrap; }
+.sec-alert {
+  margin-top: 12px; padding: 10px 16px; border-radius: 8px; font-size: 13px; font-weight: 600;
+  background: rgba(248, 81, 73, 0.12); border: 1px solid var(--err); color: var(--err);
+  animation: alertFlash 0.6s ease;
+}
+.sec-alert[hidden] { display: none; }
+@keyframes alertFlash {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+.sec-timeline {
+  margin-top: 14px; max-height: 240px; overflow-y: auto;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.sec-timeline .tl-entry {
+  display: flex; align-items: center; gap: 10px; padding: 5px 10px;
+  border-radius: 6px; font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--panel-2);
+}
+.sec-timeline .tl-entry .tl-time { color: var(--muted); white-space: nowrap; }
+.sec-timeline .tl-entry .tl-dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; }
+.sec-timeline .tl-entry .tl-dot.ok { background: var(--ok); }
+.sec-timeline .tl-entry .tl-dot.err { background: var(--err); }
+.sec-timeline .tl-entry .tl-dot.warn { background: var(--warn); }
+.sec-timeline .tl-entry .tl-type { font-weight: 500; }
+.sec-timeline .tl-entry .tl-cipher { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: center; }
 .field { margin-bottom: 12px; }
 .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
@@ -198,11 +259,25 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: cent
   <div class="cards" id="cards"></div>
   <section class="panel" id="securityPanel" hidden>
     <h2>安全审计与攻防演练</h2>
-    <pre class="mono" id="securityState" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre>
-    <button class="btn" type="button" id="simulateTamper" aria-pressed="false">[模拟攻击1] 篡改云端程序度量</button>
-    <button class="btn" type="button" id="simulateRollback" aria-pressed="false">[模拟攻击2] 回滚数据库旧快照</button>
+    <div class="security-overview" id="securityOverview">
+      <div class="sec-chain">
+        <div class="sec-protocol" id="secProtocol"></div>
+        <div class="sec-state-visual" id="secStateVisual"></div>
+      </div>
+      <div class="sec-attacks" id="secAttacks">
+        <button class="sec-attack-btn" type="button" id="simulateTamper" aria-pressed="false">
+          <span class="sec-icon">⚡</span>
+          <span class="sec-label">篡改程序度量</span>
+        </button>
+        <button class="sec-attack-btn" type="button" id="simulateRollback" aria-pressed="false">
+          <span class="sec-icon">⏪</span>
+          <span class="sec-label">回滚旧快照</span>
+        </button>
+      </div>
+    </div>
+    <div class="sec-alert" id="securityAlert" hidden></div>
     <div class="msg" id="securityMsg" role="status"></div>
-    <pre class="mono" id="securityLogs" style="white-space:pre-wrap;overflow-wrap:anywhere;max-height:280px;overflow:auto"></pre>
+    <div class="sec-timeline" id="securityLogs"></div>
   </section>
 
   <div class="panel">
@@ -465,15 +540,46 @@ footer { color: var(--muted); font-size: 12px; margin-top: 8px; text-align: cent
     var security = data.security;
     document.getElementById("securityPanel").hidden = !security;
     if (security) {
-      document.getElementById("securityState").textContent = security.protocol + "\n程序签名度量 " + security.code_measurement_hash +
-        "\n状态链 v" + security.current_version + " · " + security.current_state_hash;
-      document.getElementById("securityLogs").textContent = (security.logs || []).map(function (entry) {
-        return fmtTime(entry.time / 1000) + " " + entry.type + " " + entry.cipher_preview;
-      }).join("\n");
+      // Protocol badge
+      document.getElementById("secProtocol").textContent = "🔐 " + security.protocol;
+      // State chain visual
+      var hashPreview = security.current_state_hash ? security.current_state_hash.slice(0, 12) + "…" : "—";
+      var measPreview = security.code_measurement_hash ? security.code_measurement_hash.slice(0, 12) + "…" : "—";
+      var stateOk = !security.simulate_tamper_attack && !security.simulate_rollback_attack;
+      document.getElementById("secStateVisual").innerHTML =
+        '<span class="ver-badge' + (stateOk ? " ok" : "") + '">v' + esc(String(security.current_version)) + '</span>' +
+        '<span class="arrow">→</span>' +
+        '<span class="hash-preview" title="' + esc(security.current_state_hash || "") + '">' + esc(hashPreview) + '</span>' +
+        '<span class="ver-badge" title="' + esc(security.code_measurement_hash || "") + '">度量 ' + esc(measPreview) + '</span>';
+      // Attack alert banner
+      var alertEl = document.getElementById("securityAlert");
+      if (security.simulate_tamper_attack || security.simulate_rollback_attack) {
+        var msgs = [];
+        if (security.simulate_tamper_attack) msgs.push("CODE_MEASUREMENT_MISMATCH");
+        if (security.simulate_rollback_attack) msgs.push("STATE_ROLLBACK_DETECTED");
+        alertEl.textContent = "⚠ " + msgs.join(" · ");
+        alertEl.hidden = false;
+      } else {
+        alertEl.hidden = true;
+      }
+      // Attack buttons
       document.getElementById("simulateTamper").disabled = !security.debug_enabled;
       document.getElementById("simulateRollback").disabled = !security.debug_enabled;
       document.getElementById("simulateTamper").setAttribute("aria-pressed", String(security.simulate_tamper_attack));
       document.getElementById("simulateRollback").setAttribute("aria-pressed", String(security.simulate_rollback_attack));
+      // Audit log timeline
+      var logTypeColor = { "ANALYSIS_COMPLETED": "ok", "APPLICATION_SIGNATURE": "ok", "CIPHER_INGRESS": "ok",
+        "ANALYSIS_FAILED": "err", "GCM_AUTH_FAILED": "err", "STATE_ROLLBACK_DETECTED": "err",
+        "PAYLOAD_INVALID": "err", "RESULT_TOO_LARGE": "err" };
+      var logs = (security.logs || []).slice(-30);
+      document.getElementById("securityLogs").innerHTML = logs.map(function (entry) {
+        var cls = logTypeColor[entry.type] || "warn";
+        return '<div class="tl-entry">' +
+          '<span class="tl-time">' + fmtTime(entry.time / 1000) + '</span>' +
+          '<span class="tl-dot ' + cls + '"></span>' +
+          '<span class="tl-type">' + esc(entry.type) + '</span>' +
+          '<span class="tl-cipher">' + esc(entry.cipher_preview || "") + '</span></div>';
+      }).join("");
     }
     var badges = "";
     badges += badge("文字模型", svc.model_configured);

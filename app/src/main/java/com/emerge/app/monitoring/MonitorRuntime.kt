@@ -380,8 +380,21 @@ class MonitorRuntime(private val app: EmergeApplication) {
         if (!service.enabled || service.endpoint.isBlank()) { unchecked(input, "云端分析未开启或服务未配置，本次未核查"); return ProcessResult.CANCELLED }
         if (input.kind == "frame" && !policy.visual) return ProcessResult.CANCELLED
         mutableState.update { it.copy(busy = true, notice = "正在云端分析采样内容") }
+        var v2ProcessedIds = emptySet<Long>()
+        var v2Completed = false
         try {
-            if (SecureChannelConfig.applies(service)) return processSecure(input, service)
+            if (SecureChannelConfig.applies(service)) {
+                val secureResult = processSecure(input, service)
+                if (secureResult != ProcessResult.DONE) return secureResult
+                v2ProcessedIds = input.snapshots.mapTo(hashSetOf()) { it.id }
+                v2Completed = v2ProcessedIds.isNotEmpty()
+                // V2 semantic analysis complete; now chain V1 fact-check if enabled,
+                // so the overlay bubble still shows Tavily-verified findings.
+                if (!input.checkFacts) return ProcessResult.DONE
+                if (!current(input) || app.audioCoordinator.settings.config.value != service) return ProcessResult.CANCELLED
+                mutableState.update { it.copy(busy = true, notice = "正在联网核查事实") }
+                // Fall through to V1 fact-check path below.
+            }
             val now = System.currentTimeMillis()
             val checkFacts = input.checkFacts
             // Keep work attribution, fact mode, authorization and relative-date context separate.
@@ -468,7 +481,9 @@ class MonitorRuntime(private val app: EmergeApplication) {
                 if (id != null) targets += visual.copy(id = id)
             }
             // Store extracted semantics separately from external fact-check sources.
+            // Preserve V2 semantics for snapshots already analyzed by processSecure.
             MonitorInputs.allocate(targets, units, System.currentTimeMillis(), input.kind, available).forEach { semantics ->
+                if (semantics.eventId in v2ProcessedIds) return@forEach
                 val snapshot = targets.first { it.id == semantics.eventId }
                 app.repository.saveSemantics(snapshot, semantics, input.deletion, transactionGuard = {
                     input.lease?.let { tasks.isLeaseCurrent(it, System.currentTimeMillis()) {
@@ -484,7 +499,7 @@ class MonitorRuntime(private val app: EmergeApplication) {
             val retryableFactFailure = checkFacts && MonitorResponseCache.retryableFailure(json)
             // Keep the extracted viewpoints, but let the existing bounded queue retry
             // transient retrieval/model failures instead of permanently completing them.
-            if (retryableFactFailure && input.lease != null) return ProcessResult.RETRY("fact_check_upstream")
+            if (retryableFactFailure && !v2Completed && input.lease != null) return ProcessResult.RETRY("fact_check_upstream")
             // Invalid or failed responses must never prevent a fresh network attempt.
             if (cached == null) synchronized(cache) {
                 if (current(input) && app.audioCoordinator.settings.config.value == service) {
@@ -504,6 +519,10 @@ class MonitorRuntime(private val app: EmergeApplication) {
             }
             val retryable = if (error is HttpFailure) error.status in setOf(408, 429) || error.status in 500..599
                 else error is java.io.IOException
+            if (v2Completed) {
+                unchecked(input, if (retryable) "网络或服务暂不可用，核查未完成" else "云端结果无法使用，核查未完成")
+                return ProcessResult.DONE
+            }
             if (input.lease != null && retryable) return ProcessResult.RETRY(if (error is HttpFailure) "http_${error.status}" else "network")
             unchecked(input, if (retryable) "网络或服务暂不可用，核查未完成，请稍后重试" else "云端结果无法使用，核查未完成，请稍后重试")
             return ProcessResult.FAILED(if (error is HttpFailure) "http_${error.status}" else "invalid_response")
@@ -514,7 +533,7 @@ class MonitorRuntime(private val app: EmergeApplication) {
         // V2 consumes retained, locally extracted text. Raw image bytes never bypass this channel.
         val targets = input.snapshots.distinctBy { it.id }
         if (targets.isEmpty()) {
-            unchecked(input, "暂无已保存文字可供安全分析")
+            if (!input.checkFacts) unchecked(input, "暂无已保存文字可供安全分析")
             return ProcessResult.DONE
         }
         val client = SecureSemanticClient(app)

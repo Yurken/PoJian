@@ -21,9 +21,19 @@ from pydantic import ValidationError
 class SecureGateway:
     def __init__(self, store, engine_factory=CognitiveApiEngine, debug=False):
         self.store, self.engine_factory, self.debug = store, engine_factory, debug
-        self.lock = threading.RLock()
+        self.state_lock = threading.RLock()
+        self._client_locks: dict[str, threading.RLock] = {}
+        self._client_locks_guard = threading.Lock()
         self.audit = SecurityAudit()
         self.reserve_budget = lambda: True
+
+    def _client_lock(self, client_id: str) -> threading.RLock:
+        with self._client_locks_guard:
+            lock = self._client_locks.get(client_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._client_locks[client_id] = lock
+            return lock
 
     @classmethod
     def from_env(cls):
@@ -35,7 +45,7 @@ class SecureGateway:
         return cls(SecurityStateStore(path, unb64(value, 32)), debug=os.getenv("POJIAN_ENABLE_DEBUG") == "1")
 
     def status(self):
-        with self.lock:
+        with self.state_lock:
             row = self.store.db.execute("SELECT version,state_hash FROM client_state ORDER BY version DESC LIMIT 1").fetchone()
             return {"protocol": "X25519 + AES-256-GCM", "enclave_mode": "SIGNED_APPLICATION_V2",
                 "code_measurement_hash": self.store.golden_measurement,
@@ -47,7 +57,7 @@ class SecureGateway:
     def toggle(self, kind):
         if not self.debug:
             return 404, {"error": "Attack simulation is disabled"}
-        with self.lock:
+        with self.state_lock:
             field = "simulate_tamper_attack" if kind == "tamper" else "simulate_rollback_attack"
             setattr(self.store, field, not getattr(self.store, field))
             self.audit.record("SIMULATED_" + kind.upper() + "_TOGGLE")
@@ -56,7 +66,7 @@ class SecureGateway:
     def attest(self, payload):
         try:
             req = AttestationRequest.model_validate(payload)
-            with self.lock:
+            with self.state_lock:
                 reply = self.store.create_attestation_bundle(req)
             self.audit.record("APPLICATION_SIGNATURE")
             return 200, reply.model_dump()
@@ -68,7 +78,7 @@ class SecureGateway:
     async def _infer(self, payload):
         engine = self.engine_factory()
         try:
-            return await asyncio.wait_for(engine.analyze(payload), timeout=45)
+            return await asyncio.wait_for(engine.analyze(payload), timeout=30)
         finally:
             await engine.close()
 
@@ -77,32 +87,38 @@ class SecureGateway:
             req = EncryptedAnalyzeRequest.model_validate(payload)
         except ValidationError:
             return 422, {"error": "Invalid encrypted request contract"}
-        # Reject concurrent submissions instead of holding unbounded threads.
-        if not self.lock.acquire(blocking=False):
+        # Per-client lock: different clients proceed concurrently; only the
+        # same client_id is serialised (crypto state chain is per-client).
+        client_lock = self._client_lock(req.client_id)
+        if not client_lock.acquire(blocking=False):
             return 429, {"error": "Signed analysis is busy"}
         try:
-            try:
-                receipt = self.store.receipt(req)
-                if receipt:
-                    return 200, receipt.model_dump()
-                session = self.store.get_session(req)
-            except KeyError:
-                return 401, {"error": "Session expired or binding invalid"}
-            except ValueError:
-                return 409, {"error": "Request identity conflict"}
+            with self.state_lock:
+                try:
+                    receipt = self.store.receipt(req)
+                    if receipt:
+                        return 200, receipt.model_dump()
+                    session = self.store.get_session(req)
+                except KeyError:
+                    return 401, {"error": "Session expired or binding invalid"}
+                except ValueError:
+                    return 409, {"error": "Request identity conflict"}
 
             def blocked(code):
                 self.audit.record(code)
-                reply = self.store.encrypt_response(session, req, {"alert_message": "安全校验失败，已阻断"},
-                    *self.store.state(req.client_id), alert=code)
-                self.store.reject(req, reply)
+                with self.state_lock:
+                    reply = self.store.encrypt_response(session, req, {"alert_message": "安全校验失败，已阻断"},
+                        *self.store.state(req.client_id), alert=code)
+                    self.store.reject(req, reply)
                 return 200, reply.model_dump()
-            try:
-                raw = self.store.decrypt_payload(session, req)
-            except (ValueError, InvalidTag):
-                return blocked("GCM_AUTH_FAILED")
-            if not self.store.matches(req):
-                return blocked("STATE_ROLLBACK_DETECTED")
+
+            with self.state_lock:
+                try:
+                    raw = self.store.decrypt_payload(session, req)
+                except (ValueError, InvalidTag):
+                    return blocked("GCM_AUTH_FAILED")
+                if not self.store.matches(req):
+                    return blocked("STATE_ROLLBACK_DETECTED")
             try:
                 try:
                     from .emerge_server import decode_json
@@ -114,25 +130,23 @@ class SecureGateway:
             self.audit.record("CIPHER_INGRESS", req.ciphertext_base64)
             if not self.reserve_budget():
                 return 429, {"error": "Daily monitor request budget exhausted"}
+            # LLM inference runs outside the state lock — no blocking.
             try:
                 result = asyncio.run(self._infer(source))
                 if result.work_id != source.work_id:
                     raise ValueError("Work identity mismatch")
             except Exception:
                 self.audit.record("ANALYSIS_FAILED")
-                # Retryable transport error: no chain advancement and session
-                # remains available for the exact already-persisted envelope.
                 return 502, {"error": "Model analysis unavailable; state unchanged"}
-            reply = self.store.encrypt_response(session, req, result.model_dump(),
-                req.expected_state_version+1, next_state_hash(req))
-            if len(reply.model_dump_json().encode()) > 240 * 1024:
-                # Leave margin for the existing HTTP JSON serializer and the
-                # Android 256 KiB cap; never commit an undeliverable receipt.
-                return blocked("RESULT_TOO_LARGE")
-            if not self.store.commit(req, reply):
-                return blocked("STATE_ROLLBACK_DETECTED")
-            self.store.sessions.pop(req.session_id, None)
+            with self.state_lock:
+                reply = self.store.encrypt_response(session, req, result.model_dump(),
+                    req.expected_state_version+1, next_state_hash(req))
+                if len(reply.model_dump_json().encode()) > 240 * 1024:
+                    return blocked("RESULT_TOO_LARGE")
+                if not self.store.commit(req, reply):
+                    return blocked("STATE_ROLLBACK_DETECTED")
+                self.store.sessions.pop(req.session_id, None)
             self.audit.record("ANALYSIS_COMPLETED", reply.ciphertext_base64)
             return 200, reply.model_dump()
         finally:
-            self.lock.release()
+            client_lock.release()

@@ -39,7 +39,8 @@ def prepare(source, destination):
             with closing(sqlite3.connect(database)) as db:
                 src.backup(db)  # Includes committed WAL content without modifying the original backup.
                 assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
-                assert db.execute("PRAGMA user_version").fetchone() == (9,)
+                assert db.execute("PRAGMA user_version").fetchone()[0] >= 9, \
+                    f"Expected Room schema version >= 9 (current DB is Room v11+)"
                 assert not db.execute("PRAGMA foreign_key_check").fetchall()
                 tables = [row[0] for row in db.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'")]
@@ -47,8 +48,13 @@ def prepare(source, destination):
                           for table in tables}
                 # Android Keystore queue envelopes cannot be decrypted on another device.
                 # Retain task history and completed results, but never resume the old phone's jobs.
-                db.execute("""UPDATE monitor_tasks SET payload='',leaseOwner='',leaseUntil=0,
-                    status=CASE WHEN status IN ('queued','running') THEN 'cancelled' ELSE status END""")
+                if "monitor_tasks" in tables:
+                    db.execute("""UPDATE monitor_tasks SET payload='',leaseOwner='',leaseUntil=0,
+                        status=CASE WHEN status IN ('queued','running') THEN 'cancelled' ELSE status END""")
+                # Clear transient rollup state so the new device recomputes cleanly.
+                for rollup_table in ("rollup_dirty", "rollup_metadata"):
+                    if rollup_table in tables:
+                        db.execute(f'DELETE FROM "{rollup_table}"')
                 db.commit()
                 db.execute("PRAGMA journal_mode=DELETE")
                 thumbnails = db.execute("SELECT fileName, byteCount FROM work_thumbnails").fetchall()

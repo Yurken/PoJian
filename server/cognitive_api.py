@@ -135,7 +135,7 @@ class CognitiveApiEngine:
             messages=[{"role": "system", "content": SYSTEM_PROMPT + "\nJSON Schema:\n" + json.dumps(schema, ensure_ascii=False)},
                       {"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
             response_format=response_format,
-            temperature=0.1, max_tokens=4000)
+            temperature=0.1, max_tokens=2500)
         choice = response.choices[0]
         if choice.finish_reason != "stop" or choice.message.refusal or not choice.message.content:
             raise ValueError("Model response incomplete or refused")

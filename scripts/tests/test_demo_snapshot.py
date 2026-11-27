@@ -66,6 +66,43 @@ class DemoSnapshotTest(unittest.TestCase):
             finally:
                 connection.close()
 
+    def test_room_v11_schema_and_rollup_state_handled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            (source / "databases").mkdir(parents=True)
+            (source / "shared_prefs").mkdir()
+            connection = sqlite3.connect(source / "databases/zhiheng.db")
+            try:
+                connection.executescript("""
+                    PRAGMA journal_mode=WAL;
+                    PRAGMA user_version=11;
+                    CREATE TABLE browse_events (id INTEGER PRIMARY KEY, visibleText TEXT, entrySource TEXT NOT NULL DEFAULT 'UNKNOWN');
+                    CREATE TABLE monitor_tasks (payload TEXT, leaseOwner TEXT, leaseUntil INTEGER, status TEXT);
+                    CREATE TABLE work_thumbnails (fileName TEXT, byteCount INTEGER);
+                    CREATE TABLE rollup_dirty (eventId INTEGER PRIMARY KEY);
+                    CREATE TABLE rollup_metadata (id INTEGER PRIMARY KEY, zone TEXT NOT NULL);
+                    INSERT INTO browse_events VALUES (1, 'v11 record', 'FEED');
+                    INSERT INTO rollup_dirty VALUES (1);
+                    INSERT INTO rollup_metadata VALUES (1, 'Asia/Shanghai');
+                """)
+                connection.commit()
+                summary = demo.prepare(source, root / "assets")
+                self.assertEqual(1, summary["tables"]["browse_events"])
+                with zipfile.ZipFile(root / "assets/demo-snapshot.zip") as archive:
+                    extracted = root / "restored-v11.db"
+                    extracted.write_bytes(archive.read("databases/zhiheng.db"))
+                restored = sqlite3.connect(extracted)
+                try:
+                    self.assertEqual((11,), restored.execute("PRAGMA user_version").fetchone())
+                    self.assertEqual([(1, "v11 record", "FEED")], restored.execute("SELECT * FROM browse_events").fetchall())
+                    self.assertEqual([], restored.execute("SELECT * FROM rollup_dirty").fetchall())
+                    self.assertEqual([], restored.execute("SELECT * FROM rollup_metadata").fetchall())
+                finally:
+                    restored.close()
+            finally:
+                connection.close()
+
 
 if __name__ == "__main__":
     unittest.main()
