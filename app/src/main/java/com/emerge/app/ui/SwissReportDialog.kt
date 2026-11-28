@@ -78,6 +78,7 @@ internal fun SwissReportDialog(events: List<BrowseEvent>, semantics: List<EventS
         report?.let { PersonalReportBrief.build(it, entrySources) }
     }
     var selection by remember(request) { mutableStateOf<SwissArgumentSelection?>(null) }
+    var previewReport by remember(request) { mutableStateOf<CognitiveReport?>(null) }
     val context = LocalContext.current
     val exportModel: SwissReportExportViewModel = viewModel()
     val exportState = exportModel.session
@@ -203,16 +204,25 @@ internal fun SwissReportDialog(events: List<BrowseEvent>, semantics: List<EventS
                         }
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             PojianButton(
+                                onClick = { report?.let { previewReport = it } },
+                                modifier = Modifier.weight(1f).testTag("report-preview-pdf"),
+                                enabled = report != null,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) { Text("预览 PDF", maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                            PojianSecondaryButton(
                                 onClick = { export(true) },
                                 modifier = Modifier.weight(1f),
-                                enabled = report != null && !exportState.exporting && exportState.pending == null
-                            ) { Text("保存 PDF") }
+                                enabled = report != null && !exportState.exporting && exportState.pending == null,
+                                border = BorderStroke(1.dp, DesignTokens.Border),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) { Text("保存 PDF", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                             PojianSecondaryButton(
                                 onClick = { export(false) },
                                 modifier = Modifier.weight(1f),
                                 enabled = report != null && !exportState.exporting && exportState.pending == null,
-                                border = BorderStroke(1.dp, DesignTokens.Border)
-                            ) { Text("导出 JSON") }
+                                border = BorderStroke(1.dp, DesignTokens.Border),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                            ) { Text("导出 JSON", maxLines = 1, overflow = TextOverflow.Ellipsis) }
                         }
                     }
                 }
@@ -221,6 +231,9 @@ internal fun SwissReportDialog(events: List<BrowseEvent>, semantics: List<EventS
     }
     if (report != null) selection?.let { selected ->
         SwissArgumentDetailSheet(selected, events, semantics, report, appNames, onDismiss = { selection = null })
+    }
+    previewReport?.let { snapshot ->
+        ReportFilePreview(ReportPreviewSource.Generated(snapshot)) { previewReport = null }
     }
 }
 
