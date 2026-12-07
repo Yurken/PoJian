@@ -19,10 +19,7 @@ class BrowseRepository(private val database: BrowseDatabase) {
     /** Must run inside the same Room transaction as the triggering mutation. */
     private suspend fun refreshRollups(zone: java.time.ZoneId = java.time.ZoneId.systemDefault()) {
         val sql = database.openHelper.writableDatabase
-        // Read persisted schema state so a rolled-back first transaction cannot leave a stale process flag.
-        val triggersInstalled = sql.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='rollup_event_insert'")
-            .use { it.moveToFirst() }
-        if (!triggersInstalled) DailyTopicRollupSchema.installTriggers(sql)
+        DailyTopicRollupSchema.ensureTriggers(sql)
         if (rollups.zone() != zone.id) {
             // A timezone change intentionally rebuilds once; ordinary reads only drain changed IDs.
             sql.execSQL("DELETE FROM rollup_facts")
@@ -139,6 +136,7 @@ class BrowseRepository(private val database: BrowseDatabase) {
     private suspend fun repairLocked() {
         if (repaired) return
         database.withTransaction {
+            DailyTopicRollupSchema.ensureTriggers(database.openHelper.writableDatabase)
             for (original in dao.chronologicalEvents()) {
                 if (original.sourceType != "accessibility") continue
                 if (WorkIdentityExtractor.isRecommendationList(original.packageName, original.visibleText)) {

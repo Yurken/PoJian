@@ -39,9 +39,9 @@ class DailyTopicRollupTest(unittest.TestCase):
         self.db.execute("INSERT INTO browse_events (id,packageName,timestamp,eventType,visibleText,parentEventId,audioSessionId) VALUES (?,'reader',?,0,'source',?,?)", (id, id, parent, session))
 
     def project(self, id, date="2026-11-16", topic="就业", work="same-work", fact="same-fact", new=True, guided=1, duration=1250):
-        self.db.execute("INSERT INTO rollup_contributions VALUES(?,?,?,?,1,?,?,1,?,'fingerprint')",
+        self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(?,?,?,?,1,?,?,1,?,'fingerprint')",
                         (id, date, topic, work, guided, duration, id))
-        self.db.execute("INSERT INTO rollup_facts VALUES(?,?,?,?,?,'reader',?,?)",
+        self.db.execute("INSERT OR ABORT INTO rollup_facts VALUES(?,?,?,?,?,'reader',?,?)",
                         (id, date, topic, fact, f"fact {fact}", id, new))
         self.db.execute("DELETE FROM rollup_dirty WHERE eventId=?", (id,))
 
@@ -163,6 +163,70 @@ class DailyTopicRollupTest(unittest.TestCase):
         median = statistics.median(timings)
         print(f"\nSQLite 1000-row materialized summary query median={median:.3f} ms; excludes ingestion, backfill, full report/PDF")
         self.assertLess(median, 20)
+
+    def test_room_or_abort_inserts_share_daily_rollup_bucket(self):
+        self.event(1)
+        self.event(2)
+        self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(1,'2026-11-16','就业','w1',1,1,1000,1,1,'fp1')")
+        self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(2,'2026-11-16','就业','w2',1,0,0,1,2,'fp2')")
+        self.db.execute("INSERT OR ABORT INTO rollup_facts VALUES(1,'2026-11-16','就业','f1','fact 1','reader',1,1)")
+        self.db.execute("INSERT OR ABORT INTO rollup_facts VALUES(2,'2026-11-16','就业','f1','fact 1','reader',2,0)")
+        self.assertEqual((2, 2, 1, 1, 1, 1, 2), self.counts())
+
+    def test_room_update_or_abort_and_semantic_triggers_when_already_dirty(self):
+        self.event(1)
+        self.assertIn((1,), self.db.execute("SELECT eventId FROM rollup_dirty").fetchall())
+        self.db.execute("UPDATE OR ABORT browse_events SET visibleText='repaired' WHERE id=1")
+        self.db.execute("INSERT OR ABORT INTO browse_semantics VALUES(1,'repaired',1,'[]','text')")
+        self.db.execute("INSERT OR REPLACE INTO browse_semantics VALUES(1,'repaired',2,'[]','text')")
+        self.db.execute("UPDATE OR ABORT browse_semantics SET inputKind='frame' WHERE eventId=1")
+        self.db.execute("DELETE FROM browse_semantics WHERE eventId=1")
+        self.assertEqual([(1,), (10001,)], self.db.execute("SELECT eventId FROM rollup_dirty ORDER BY eventId").fetchall())
+
+    def test_legacy_070_or_ignore_triggers_repaired_before_or_abort(self):
+        legacy_triggers = [
+            "DROP TRIGGER IF EXISTS rollup_event_update",
+            "CREATE TRIGGER rollup_event_update AFTER UPDATE ON browse_events BEGIN INSERT OR IGNORE INTO rollup_dirty VALUES(NEW.id); END",
+            "DROP TRIGGER IF EXISTS rollup_contribution_insert",
+            """CREATE TRIGGER rollup_contribution_insert AFTER INSERT ON rollup_contributions
+            BEGIN
+            INSERT OR IGNORE INTO daily_topic_rollup VALUES(NEW.dateKey,NEW.topicName,0,0,0,0,0,0,0,0);
+            UPDATE daily_topic_rollup SET viewEvents=viewEvents+NEW.viewEvents,
+                uniqueWorks=uniqueWorks+CASE WHEN NEW.viewEvents=1 AND
+                    NOT EXISTS (SELECT 1 FROM rollup_contributions WHERE dateKey=NEW.dateKey AND topicName=NEW.topicName AND workKey=NEW.workKey AND viewEvents=1 AND eventId!=NEW.eventId) THEN 1 ELSE 0 END,
+                guidanceEvents=guidanceEvents+NEW.guidanceEvents,
+                guidanceDurationMillis=guidanceDurationMillis+NEW.guidanceDurationMillis,
+                guidanceDurationSec=(guidanceDurationMillis+NEW.guidanceDurationMillis)/1000,
+                analyzedEvents=analyzedEvents+NEW.analyzedEvents
+            WHERE dateKey=NEW.dateKey AND topicName=NEW.topicName;
+            END""",
+        ]
+        for sql in legacy_triggers:
+            self.db.execute(sql)
+        self.event(1)
+        self.event(2)
+        self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(1,'2026-11-16','就业','w1',1,0,0,1,1,'fp1')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(2,'2026-11-16','就业','w2',1,0,0,1,2,'fp2')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE OR ABORT browse_events SET visibleText='repaired' WHERE id=1")
+
+        valid_count = self.db.execute(
+            """SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (
+                'rollup_event_insert','rollup_event_update','rollup_semantic_insert',
+                'rollup_semantic_update','rollup_semantic_delete',
+                'rollup_contribution_insert','rollup_contribution_delete',
+                'rollup_fact_insert','rollup_fact_delete') AND sql NOT LIKE '%OR IGNORE%'"""
+        ).fetchone()[0]
+        self.assertNotEqual(9, valid_count)
+
+        for sql in statements():
+            if "TRIGGER" in sql:
+                self.db.execute(sql)
+
+        self.db.execute("UPDATE OR ABORT browse_events SET visibleText='repaired' WHERE id=1")
+        self.db.execute("INSERT OR ABORT INTO rollup_contributions VALUES(2,'2026-11-16','就业','w2',1,0,0,1,2,'fp2')")
+        self.assertEqual((2, 2, 0, 0, 0, 0, 2), self.counts())
 
 
 if __name__ == "__main__":
