@@ -116,4 +116,15 @@ class MonitorOverlayLayoutTest {
         assertEquals(10, monitorOverlayRightX(100, 80, 104))
         assertEquals(0, monitorOverlayRightX(80, 120, 104))
     }
+
+    @Test fun argbHelpersPreserveChannelsAndClampInputs() {
+        assertEquals(0x6E123456, withArgbAlpha(0xFF123456.toInt(), 110))
+        assertEquals(0x00123456, withArgbAlpha(0xFF123456.toInt(), -5))
+        assertEquals(0xFF123456.toInt(), withArgbAlpha(0x00123456, 300))
+
+        assertEquals(0xFF102030.toInt(), tintArgb(0xFF102030.toInt(), 0xFFFFFF, 0f))
+        assertEquals(0x80FFFFFF.toInt(), tintArgb(0x80102030.toInt(), 0xFFFFFF, 1f))
+        assertEquals(0xFF808080.toInt(), tintArgb(0xFF000000.toInt(), 0xFFFFFF, 0.5f))
+        assertEquals(0xFF102030.toInt(), tintArgb(0xFF102030.toInt(), 0xFFFFFF, Float.NaN))
+    }
 }
