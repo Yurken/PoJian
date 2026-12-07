@@ -42,6 +42,9 @@ import com.emerge.app.data.BrowseEvent
 import com.emerge.app.ui.StatisticsPeriod
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.roundToInt
@@ -51,6 +54,29 @@ private data class OverlayAnalysisInput(
     val semantics: List<EventSemantics>,
     val generation: Long,
     val minute: Long
+)
+
+private sealed interface RefreshOutcome {
+    data object Hide : RefreshOutcome
+    data object PrivatePage : RefreshOutcome
+    data class Active(
+        val packageName: String,
+        val windowId: Int,
+        val bounds: Rect,
+        val sensitiveInput: Boolean,
+        val text: String
+    ) : RefreshOutcome
+}
+
+private data class AppliedOverlayGeometry(
+    val width: Int,
+    val height: Int,
+    val x: Int,
+    val y: Int,
+    val bubbleSize: Int,
+    val bubbleTop: Int,
+    val panelTop: Int,
+    val panelHeight: Int
 )
 
 /** Mounted only in an explicitly selected, unlocked foreground application. */
@@ -99,6 +125,9 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     fun blockPrivatePage() { sensitiveInputVisible = true; clearScreen(); hide() }
     private var windowId = -1
     private var bounds = Rect()
+    private val refreshMutex = Mutex()
+    private val refreshInFlight = AtomicBoolean(false)
+    private var lastLayout: AppliedOverlayGeometry? = null
     private val position = WindowManager.LayoutParams(WindowManager.LayoutParams.WRAP_CONTENT,
         WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
         WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
@@ -180,22 +209,39 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         }
     }
     fun onEvent(event: AccessibilityEvent?) {
-        if (event == null || event.packageName?.toString() == service.packageName) return
+        if (event == null) return
+        val eventPackage = event.packageName?.toString().orEmpty()
+        if (eventPackage == service.packageName ||
+            eventPackage == "com.android.systemui" ||
+            eventPackage == "com.vivo.upslide" ||
+            eventPackage.startsWith("com.android.inputmethod") ||
+            eventPackage.contains("keyboard", ignoreCase = true)
+        ) return
         localThumbnails.invalidate()
         if (event.eventType in setOf(AccessibilityEvent.TYPE_VIEW_SCROLLED, AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED)) {
             revision++
             // Revoke screen binding immediately; do not wait for the next periodic sample.
             monitor.revokeScreen()
             sampling.observeContext("", SystemClock.elapsedRealtime())
-            collapsePanel()
+            if (panelAutomatic) collapsePanel()
         }
-        if (event.packageName?.toString() !in app.captureSettings.allowedPackages.value &&
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) { clearScreen(); hide() }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            eventPackage.isNotBlank() &&
+            eventPackage !in app.captureSettings.allowedPackages.value
+        ) {
+            if (!dragging) {
+                clearScreen()
+                hide()
+            } else {
+                requestRefresh()
+            }
+            return
+        }
         // Payment dialogs can replace content without changing the window id.
         val now = SystemClock.elapsedRealtime()
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED && now - lastContentRefresh >= 400) {
             lastContentRefresh = now
-            refresh()
+            requestRefresh()
         }
     }
     private fun samplingScope(): String = monitor.state.value.contextToken.let {
@@ -207,46 +253,76 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         sampling.observeContext("", SystemClock.elapsedRealtime())
         lastMaterial = null
     }
-    @Suppress("DEPRECATION")
-    private fun refresh() {
-        val power = service.getSystemService(android.os.PowerManager::class.java)
-        val lock = service.getSystemService(android.app.KeyguardManager::class.java)
-        if (!app.captureSettings.enabled.value || !power.isInteractive || lock.isKeyguardLocked) {
-            clearScreen(); hide(); return
+    private fun requestRefresh() {
+        if (dragging || !refreshInFlight.compareAndSet(false, true)) return
+        scope.launch {
+            try {
+                refresh()
+            } finally {
+                refreshInFlight.set(false)
+            }
         }
-        val root = service.rootInActiveWindow ?: run { clearScreen(); hide(); return }
-        try {
-            val name = root.packageName?.toString().orEmpty()
-            if (name == service.packageName || name !in app.captureSettings.allowedPackages.value ||
-                name.startsWith("com.android.inputmethod") || name.contains("keyboard", true) || name == "com.android.systemui") {
-                clearScreen(); hide(); return
-            }
-            windowId = root.windowId
-            root.getBoundsInScreen(bounds)
-            val privacy = com.emerge.app.capture.PagePrivacyGuard.inspect(root, bounds)
-            if (privacy.blockText) { blockPrivatePage(); return }
-            val (structureText, text) = visibleText(root)
-            if (com.emerge.app.capture.WorkIdentityExtractor.isRecommendationList(name, structureText)) {
-                clearScreen(); hide(); return
-            }
-            val token = screenScope.token(name, windowId, revision, text)
-            monitor.setScreen(name, text, token)
-            sampling.observeContext(samplingScope(), SystemClock.elapsedRealtime())
-        } finally { root.recycle() }
     }
     @Suppress("DEPRECATION")
-    private fun visibleText(root: AccessibilityNodeInfo): Pair<String, String> {
+    private suspend fun refresh(force: Boolean = false) {
+        refreshMutex.withLock {
+            if (!force && dragging) return
+            val outcome = withContext(Dispatchers.Default) {
+                val power = service.getSystemService(android.os.PowerManager::class.java)
+                val lock = service.getSystemService(android.app.KeyguardManager::class.java)
+                if (!app.captureSettings.enabled.value || !power.isInteractive || lock.isKeyguardLocked) {
+                    return@withContext RefreshOutcome.Hide
+                }
+                val root = service.rootInActiveWindow ?: return@withContext RefreshOutcome.Hide
+                try {
+                    val name = root.packageName?.toString().orEmpty()
+                    if (name == service.packageName || name !in app.captureSettings.allowedPackages.value ||
+                        name.startsWith("com.android.inputmethod") || name.contains("keyboard", true) || name == "com.android.systemui") {
+                        return@withContext RefreshOutcome.Hide
+                    }
+                    val activeWindowId = root.windowId
+                    val rootBounds = Rect()
+                    root.getBoundsInScreen(rootBounds)
+                    val privacy = com.emerge.app.capture.PagePrivacyGuard.inspect(root, rootBounds)
+                    if (privacy.blockText) return@withContext RefreshOutcome.PrivatePage
+                    val (texts, sensitive) = visibleText(root, rootBounds)
+                    val (structureText, text) = texts
+                    if (com.emerge.app.capture.WorkIdentityExtractor.isRecommendationList(name, structureText)) {
+                        return@withContext RefreshOutcome.Hide
+                    }
+                    RefreshOutcome.Active(name, activeWindowId, rootBounds, sensitive, text)
+                } finally {
+                    root.recycle()
+                }
+            }
+            if (!force && dragging) return
+            when (outcome) {
+                RefreshOutcome.Hide -> { clearScreen(); hide() }
+                RefreshOutcome.PrivatePage -> blockPrivatePage()
+                is RefreshOutcome.Active -> {
+                    windowId = outcome.windowId
+                    bounds.set(outcome.bounds)
+                    sensitiveInputVisible = outcome.sensitiveInput
+                    val token = screenScope.token(outcome.packageName, outcome.windowId, revision, outcome.text)
+                    monitor.setScreen(outcome.packageName, outcome.text, token)
+                    sampling.observeContext(samplingScope(), SystemClock.elapsedRealtime())
+                }
+            }
+        }
+    }
+    @Suppress("DEPRECATION")
+    private fun visibleText(root: AccessibilityNodeInfo, screenBounds: Rect): Pair<Pair<String, String>, Boolean> {
         val lines = linkedSetOf<String>(); var count = 0; var characters = 0
         val content = linkedSetOf<String>()
-        sensitiveInputVisible = false
+        var sensitive = false
         fun visit(node: AccessibilityNodeInfo, depth: Int) {
-            if (++count > 1500 || depth > 40) { sensitiveInputVisible = true; return }
+            if (++count > 1500 || depth > 40) { sensitive = true; return }
             val rectangle = Rect(); node.getBoundsInScreen(rectangle)
             if (node.isPassword || node.isEditable) {
-                if (node.isVisibleToUser && Rect.intersects(rectangle, bounds)) sensitiveInputVisible = true
+                if (node.isVisibleToUser && Rect.intersects(rectangle, screenBounds)) sensitive = true
                 return
             }
-            if (node.isVisibleToUser && Rect.intersects(rectangle, bounds)) {
+            if (node.isVisibleToUser && Rect.intersects(rectangle, screenBounds)) {
                 if (characters < 6000) {
                     com.emerge.app.capture.PlatformTextCleaner.nodeText(node.text?.toString()?.take(2000).orEmpty(),
                         node.contentDescription?.toString()?.take(2000).orEmpty(), node.viewIdResourceName.orEmpty())
@@ -258,12 +334,12 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 }
             }
             for (i in 0 until node.childCount) {
-                if (count >= 1500) { sensitiveInputVisible = true; break }
+                if (count >= 1500) { sensitive = true; break }
                 node.getChild(i)?.let { child -> try { visit(child, depth + 1) } finally { child.recycle() } }
             }
         }
         visit(root, 0)
-        return lines.joinToString("\n").take(6000) to content.joinToString("\n").take(6000)
+        return (lines.joinToString("\n").take(6000) to content.joinToString("\n").take(6000)) to sensitive
     }
 
     @Suppress("DEPRECATION")
@@ -311,7 +387,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     try {
                         ensureActive()
-                        refresh()
+                        refresh(force = true)
                         if (sensitiveInputVisible || samplingScope() != sampleScope || windowId != capturedWindow ||
                             !app.captureSettings.isPermissionCurrent(state.currentPackage, permission)) return@launch
                         val parent = capturedWork?.takeIf { localThumbnails.revision == captureRevision }
@@ -336,7 +412,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                                 finally { bitmap.recycle() }
                             } finally { wrapped?.recycle() }
                         }
-                        refresh()
+                        refresh(force = true)
                         if (prepared == null || sensitiveInputVisible || samplingScope() != sampleScope || localThumbnails.revision != captureRevision || windowId != capturedWindow ||
                             !app.captureSettings.isPermissionCurrent(state.currentPackage, permission)) return@launch
                         val (encoded, recognized) = prepared
@@ -395,8 +471,18 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         return metrics.widthPixels to metrics.heightPixels
     }
 
-    private fun layoutOverlay() {
+    private fun overlayEdgeMargin(): Int {
+        val gestureRight = if (Build.VERSION.SDK_INT >= 30) {
+            manager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+                WindowInsets.Type.systemGestures()
+            ).right
+        } else 0
+        return maxOf(dp(26), gestureRight.coerceAtMost(dp(32)))
+    }
+
+    private fun layoutOverlay(force: Boolean = false) {
         val view = rootView ?: return
+        if (dragging && !force) return
         val (screenWidth, screenHeight) = overlaySize()
         val availableWidth = (screenWidth - dp(8)).coerceAtLeast(1)
         val availableHeight = (screenHeight - dp(16)).coerceAtLeast(1)
@@ -440,18 +526,45 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             View.MeasureSpec.makeMeasureSpec((availableHeight - diameter - dp(8)).coerceAtLeast(0), View.MeasureSpec.AT_MOST))
         val layout = monitorOverlayLayout(availableWidth, availableHeight, diameter, width,
             bubbleAnchorY, if (expanded) panel?.measuredHeight ?: 0 else 0, dp(8), expanded)
+        val maxX = (screenWidth - layout.width).coerceAtLeast(0)
+        val targetX = if (dragging) position.x.coerceIn(0, maxX)
+            else monitorOverlayRightX(screenWidth, layout.width, overlayEdgeMargin())
+        val next = AppliedOverlayGeometry(layout.width, layout.height, targetX, layout.top,
+            layout.bubbleSize, layout.bubbleTop, layout.panelTop, layout.panelHeight)
+        if (!force && next == lastLayout) return
         bubbleAnchorY = layout.top + layout.bubbleTop
-        bubble?.layoutParams = FrameLayout.LayoutParams(layout.bubbleSize, layout.bubbleSize, Gravity.RIGHT).apply {
-            topMargin = layout.bubbleTop
+        bubble?.let { b ->
+            val lp = (b.layoutParams as? FrameLayout.LayoutParams)
+                ?: FrameLayout.LayoutParams(layout.bubbleSize, layout.bubbleSize, Gravity.RIGHT)
+            if (lp.width != layout.bubbleSize || lp.height != layout.bubbleSize ||
+                lp.gravity != Gravity.RIGHT || lp.topMargin != layout.bubbleTop) {
+                lp.width = layout.bubbleSize
+                lp.height = layout.bubbleSize
+                lp.gravity = Gravity.RIGHT
+                lp.topMargin = layout.bubbleTop
+                b.layoutParams = lp
+            }
         }
-        panel?.layoutParams = FrameLayout.LayoutParams(layout.width, layout.panelHeight).apply { topMargin = layout.panelTop }
+        panel?.let { p ->
+            val lp = (p.layoutParams as? FrameLayout.LayoutParams)
+                ?: FrameLayout.LayoutParams(layout.width, layout.panelHeight)
+            if (lp.width != layout.width || lp.height != layout.panelHeight || lp.topMargin != layout.panelTop) {
+                lp.width = layout.width
+                lp.height = layout.panelHeight
+                lp.topMargin = layout.panelTop
+                p.layoutParams = lp
+            }
+        }
         view.measure(View.MeasureSpec.makeMeasureSpec(layout.width, View.MeasureSpec.EXACTLY),
             View.MeasureSpec.makeMeasureSpec(layout.height, View.MeasureSpec.EXACTLY))
         position.width = layout.width
         position.height = layout.height
-        val right = (screenWidth - layout.width - dp(4)).coerceAtLeast(0)
-        position.x = if (dragging) position.x.coerceIn(0, right) else right
+        position.x = targetX
         position.y = layout.top
+        lastLayout = next
+        if (layout.width > 0 && layout.height > 0) {
+            view.systemGestureExclusionRects = listOf(Rect(0, 0, layout.width, layout.height))
+        }
         runCatching { manager.updateViewLayout(view, position) }
     }
 
@@ -467,7 +580,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     }
 
     private fun show() {
-        if (rootView != null) { layoutOverlay(); return }
+        if (rootView != null) return
         val textColor = Color.rgb(9, 9, 11)
         val mutedColor = Color.rgb(113, 113, 122)
         val borderColor = Color.rgb(228, 228, 231)
@@ -478,7 +591,11 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         val dangerTextColor = Color.rgb(185, 28, 28)
         val dangerBgColor = Color.rgb(254, 242, 242)
         val dangerBorderColor = Color.rgb(254, 202, 202)
-        val view = FrameLayout(service)
+        val view = FrameLayout(service).apply {
+            addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                if (v.width > 0 && v.height > 0) v.systemGestureExclusionRects = listOf(Rect(0, 0, v.width, v.height))
+            }
+        }
         val ringDrawable = MonitorBubbleDrawable(service.resources.displayMetrics.density)
         bubbleDrawable = ringDrawable
         val ball = FrameLayout(service).apply {
@@ -487,6 +604,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 android.content.res.ColorStateList.valueOf(0x1409090B),
                 ringDrawable,
                 ContextCompat.getDrawable(service, R.drawable.bg_monitor_bubble_v6))
+            isClickable = true
             isFocusable = true
             accessibilityDelegate = object : View.AccessibilityDelegate() {
                 override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfo) {
@@ -730,7 +848,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
 
         view.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT))
-        var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f; var moved = false
+        var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f; var dragMaxX = 0; var dragMaxY = 0; var moved = false
         val slop = ViewConfiguration.get(service).scaledTouchSlop
         ball.setOnClickListener {
             if (scroll.visibility == View.VISIBLE && !panelAutomatic) collapsePanel()
@@ -741,6 +859,9 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         ball.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    val (sw, sh) = overlaySize()
+                    dragMaxX = (sw - position.width).coerceAtLeast(0)
+                    dragMaxY = (sh - position.height).coerceAtLeast(0)
                     startX = position.x + ball.left; startY = bubbleAnchorY
                     touchX = event.rawX; touchY = event.rawY; moved = false
                     ball.drawableHotspotChanged(event.x, event.y); ball.isPressed = true
@@ -752,33 +873,53 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 }
                 MotionEvent.ACTION_MOVE -> {
                     val dx = event.rawX - touchX; val dy = event.rawY - touchY
-                    moved = moved || abs(dx) > slop || abs(dy) > slop
-                    if (moved) {
+                    if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
+                        moved = true
                         ball.isPressed = false
+                        if (scroll.visibility == View.VISIBLE) {
+                            collapsePanel()
+                            val (sw, sh) = overlaySize()
+                            dragMaxX = (sw - position.width).coerceAtLeast(0)
+                            dragMaxY = (sh - position.height).coerceAtLeast(0)
+                            startX = position.x
+                            startY = position.y
+                        }
                         dragging = true
-                        if (scroll.visibility == View.VISIBLE) collapsePanel()
-                        position.x = startX + dx.toInt()
-                        bubbleAnchorY = startY + dy.toInt()
-                        layoutOverlay()
-                    }; true
+                    }
+                    if (moved) {
+                        val nx = (startX + dx.toInt()).coerceIn(0, dragMaxX)
+                        val ny = (startY + dy.toInt()).coerceIn(0, dragMaxY)
+                        if (nx != position.x || ny != position.y) {
+                            position.x = nx
+                            position.y = ny
+                            bubbleAnchorY = ny
+                            lastLayout = null
+                            runCatching { manager.updateViewLayout(view, position) }
+                        }
+                    }
+                    true
                 }
                 MotionEvent.ACTION_UP -> {
                     ball.isPressed = false
+                    val wasMoved = moved
                     dragging = false
                     if (ValueAnimator.areAnimatorsEnabled()) {
                         ball.animate().cancel()
                         ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     }
-                    if (!moved) ball.performClick() else layoutOverlay()
+                    if (!wasMoved) ball.performClick() else layoutOverlay(force = true)
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
-                    ball.isPressed = false; dragging = false
+                    ball.isPressed = false
+                    val wasDragging = dragging
+                    dragging = false
                     if (ValueAnimator.areAnimatorsEnabled()) {
                         ball.animate().cancel()
                         ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     }
-                    layoutOverlay(); true
+                    if (wasDragging) layoutOverlay(force = true)
+                    true
                 }
                 else -> false
             }
@@ -787,7 +928,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             manager.addView(view, position); rootView = view; bubble = ball; bubbleValue = value; panel = scroll; detail = label
             expandDetail = detailToggle
             renderOverlay()
-            layoutOverlay()
+            layoutOverlay(force = true)
         }
         catch (_: Exception) { monitor.notice("悬浮球无法显示，请检查辅助功能服务状态") }
     }
@@ -927,7 +1068,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         panel = null; detail = null; concentrationCard = null; concentrationTrack = null
         concentrationFill = null; concentrationSpacer = null; secondaryActionRow = null
         expandDetail = null; detailExpanded = false; displayedFindingId = null
-        panelFinding = null; dragging = false; actions.clear(); detailValues.clear(); detailRows.clear()
+        panelFinding = null; dragging = false; lastLayout = null; actions.clear(); detailValues.clear(); detailRows.clear()
     }
     fun onConfigurationChanged() {
         if (rootView == null) return

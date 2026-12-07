@@ -99,4 +99,21 @@ class MonitorOverlayLayoutTest {
         assertNull(concentrationThemeOrDefault(Float.NaN))
         assertNotNull(concentrationThemeOrDefault(0.75f))
     }
+
+    @Test fun rightEdgeMarginClearsSystemGestureBarForCollapsedAndExpandedOverlays() {
+        val screenWidth = 1440
+        val gestureWidth = 96
+        val edgeMargin = 104
+        val collapsedX = monitorOverlayRightX(screenWidth, 224, edgeMargin)
+        val expandedX = monitorOverlayRightX(screenWidth, 1184, edgeMargin)
+        assertTrue(collapsedX + 224 <= screenWidth - gestureWidth)
+        assertEquals(collapsedX + 224, expandedX + 1184)
+        assertEquals(1112, collapsedX)
+        assertEquals(152, expandedX)
+    }
+
+    @Test fun narrowViewportCentersOverlayWithoutNegativeOrOverflowingX() {
+        assertEquals(10, monitorOverlayRightX(100, 80, 104))
+        assertEquals(0, monitorOverlayRightX(80, 120, 104))
+    }
 }

@@ -43,6 +43,12 @@ internal fun monitorOverlayLayout(
     )
 }
 
+internal fun monitorOverlayRightX(screenWidth: Int, overlayWidth: Int, edgeMargin: Int): Int {
+    val maxX = (screenWidth - overlayWidth).coerceAtLeast(0)
+    if (maxX <= edgeMargin) return maxX / 2
+    return (screenWidth - overlayWidth - edgeMargin).coerceIn(0, maxX)
+}
+
 internal data class MonitorOverlayText(val text: String, val expandable: Boolean)
 
 internal fun monitorOverlayFindingText(finding: MonitorFinding?, expanded: Boolean): MonitorOverlayText {
