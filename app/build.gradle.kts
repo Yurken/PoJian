@@ -114,8 +114,8 @@ android {
         applicationId = "com.zhiheng.app"
         minSdk = 29
         targetSdk = 34
-        versionCode = 103
-        versionName = "0.7.0"
+        versionCode = 104
+        versionName = "0.7.1"
         buildConfigField("boolean", "BUNDLED_DEMO_DATA", hasDemoSnapshot.toString())
         // Optional smaller package for a known device; default APK keeps all upstream ABIs.
         providers.gradleProperty("emergeAbi").orNull?.let { selectedAbi ->
