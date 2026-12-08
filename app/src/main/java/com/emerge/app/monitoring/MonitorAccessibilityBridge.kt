@@ -1,7 +1,10 @@
 package com.emerge.app.monitoring
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -9,9 +12,6 @@ import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.graphics.drawable.InsetDrawable
-import android.graphics.drawable.ShapeDrawable
-import android.graphics.drawable.shapes.OvalShape
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -76,23 +76,37 @@ private data class AppliedOverlayGeometry(
     val height: Int,
     val x: Int,
     val y: Int,
-    val bubbleSize: Int,
-    val bubbleTop: Int,
+    val carrierWidth: Int,
+    val carrierHeight: Int,
+    val carrierTop: Int,
     val panelTop: Int,
-    val panelHeight: Int
+    val panelHeight: Int,
+    val dockSide: OverlayDockSide,
+    val tucked: Boolean
 )
 
 /** Mounted only in an explicitly selected, unlocked foreground application. */
 class MonitorAccessibilityBridge(private val service: AccessibilityService, private val app: EmergeApplication) {
+    private companion object {
+        const val IDLE_TUCK_DELAY_MS = 4500L
+        const val PREF_DOCK_SIDE = "dock_side"
+        const val PREF_ANCHOR_RATIO = "anchor_y_ratio"
+    }
+
     private val monitor get() = app.monitor
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val manager = service.getSystemService(WindowManager::class.java)
+    private val overlayPrefs by lazy { service.getSharedPreferences("monitor_overlay", Context.MODE_PRIVATE) }
     private var rootView: FrameLayout? = null
     private var bubble: FrameLayout? = null
     private var bubbleValue: TextView? = null
-    private var bubbleDrawable: MonitorBubbleDrawable? = null
+    private var bubbleDrawable: MonitorCocoonDrawable? = null
     private var scanAnimator: ValueAnimator? = null
     private var shareAnimator: ValueAnimator? = null
+    private var snapAnimator: ValueAnimator? = null
+    private var idleTuckJob: Job? = null
+    private var dockSide: OverlayDockSide = OverlayDockSide.RIGHT
+    private var isTucked = false
     private var bubbleAnchorY = dp(260)
     private var overlayPresentation = MonitorOverlayPresentation()
     private var panelFinding: MonitorFinding? = null
@@ -457,10 +471,34 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         }
     }
     private fun dp(value: Int) = (value * service.resources.displayMetrics.density).roundToInt()
-    private fun bubbleDiameter(): Int {
-        val paint = bubbleValue?.paint ?: return dp(60)
-        return maxOf(dp(60), ceil(paint.measureText("100%")).toInt() + dp(34),
-            ceil(paint.fontMetrics.bottom - paint.fontMetrics.top).toInt() + dp(30))
+
+    private fun activeCarrierSize(): Pair<Int, Int> {
+        val paint = bubbleValue?.paint ?: return dp(56) to dp(76)
+        val width = maxOf(dp(56), ceil(paint.measureText("100%")).toInt() + dp(24))
+        val textHeight = ceil(paint.fontMetrics.bottom - paint.fontMetrics.top).toInt()
+        val height = maxOf(dp(76), textHeight + dp(52), (width * 1.32f).roundToInt())
+        return width to height
+    }
+
+    private fun tuckedCarrierSize(): Pair<Int, Int> = dp(24) to dp(64)
+
+    private fun loadOverlayPosition() {
+        dockSide = when (overlayPrefs.getString(PREF_DOCK_SIDE, null)) {
+            OverlayDockSide.LEFT.name -> OverlayDockSide.LEFT
+            else -> OverlayDockSide.RIGHT
+        }
+    }
+
+    private fun loadAnchorY(availableHeight: Int, carrierHeight: Int): Int {
+        val savedRatio = overlayPrefs.getFloat(PREF_ANCHOR_RATIO, -1f)
+        return monitorOverlayAnchorYFromRatio(savedRatio, availableHeight, carrierHeight, bubbleAnchorY)
+    }
+
+    private fun saveOverlayPosition(side: OverlayDockSide, ratio: Float) {
+        overlayPrefs.edit()
+            .putString(PREF_DOCK_SIDE, side.name)
+            .putFloat(PREF_ANCHOR_RATIO, ratio.coerceIn(0f, 1f))
+            .apply()
     }
 
     private fun overlaySize(): Pair<Int, Int> {
@@ -475,13 +513,134 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         return metrics.widthPixels to metrics.heightPixels
     }
 
-    private fun overlayEdgeMargin(): Int {
-        val gestureRight = if (Build.VERSION.SDK_INT >= 30) {
-            manager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
+    private fun overlayEdgeMargin(side: OverlayDockSide = dockSide): Int {
+        val gestureInset = if (Build.VERSION.SDK_INT >= 30) {
+            val insets = manager.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
                 WindowInsets.Type.systemGestures()
-            ).right
+            )
+            if (side == OverlayDockSide.LEFT) insets.left else insets.right
         } else 0
-        return maxOf(dp(26), gestureRight.coerceAtMost(dp(32)))
+        return maxOf(dp(26), gestureInset.coerceAtMost(dp(32)))
+    }
+
+    private fun cancelSnapAnimation() {
+        snapAnimator?.cancel()
+        snapAnimator = null
+    }
+
+    private fun cancelIdleTuck() {
+        idleTuckJob?.cancel()
+        idleTuckJob = null
+    }
+
+    private fun scheduleIdleTuck() {
+        cancelIdleTuck()
+        if (rootView == null || dragging || isTucked || panel?.visibility == View.VISIBLE || monitor.state.value.busy) {
+            return
+        }
+        idleTuckJob = scope.launch {
+            delay(IDLE_TUCK_DELAY_MS)
+            idleTuckJob = null
+            if (rootView != null && !dragging && !isTucked && panel?.visibility != View.VISIBLE && !monitor.state.value.busy) {
+                setTucked(true, animate = true)
+            }
+        }
+    }
+
+    private fun setTucked(tucked: Boolean, animate: Boolean) {
+        val view = rootView ?: return
+        if (tucked && (panel?.visibility == View.VISIBLE || dragging)) return
+        cancelSnapAnimation()
+        if (tucked == isTucked) {
+            layoutOverlay(force = true)
+            return
+        }
+        val (screenWidth, screenHeight) = overlaySize()
+        val availableWidth = (screenWidth - dp(8)).coerceAtLeast(1)
+        val availableHeight = (screenHeight - dp(16)).coerceAtLeast(1)
+        val (activeW, activeH) = activeCarrierSize()
+        val clampedActiveW = activeW.coerceIn(1, availableWidth)
+        val clampedActiveH = activeH.coerceIn(1, availableHeight)
+
+        if (!animate || !ValueAnimator.areAnimatorsEnabled()) {
+            isTucked = tucked
+            bubbleDrawable?.tuckProgress = if (tucked) 1f else 0f
+            bubbleValue?.alpha = if (tucked) 0f else 1f
+            layoutOverlay(force = true)
+            return
+        }
+
+        val edgeX = if (dockSide == OverlayDockSide.LEFT) 0 else (screenWidth - clampedActiveW).coerceAtLeast(0)
+        val activeX = monitorOverlayDockedX(screenWidth, clampedActiveW, overlayEdgeMargin(dockSide), dockSide, tucked = false)
+        val startTuck = bubbleDrawable?.tuckProgress ?: if (isTucked) 1f else 0f
+
+        if (!tucked) {
+            // Wake: expand window frame at the flush edge first so the ear never jumps, then glide out.
+            isTucked = false
+            val anchor = bubbleAnchorY.coerceIn(0, (availableHeight - clampedActiveH).coerceAtLeast(0))
+            bubbleAnchorY = anchor
+            bubble?.let { b ->
+                b.layoutParams = FrameLayout.LayoutParams(
+                    clampedActiveW,
+                    clampedActiveH,
+                    if (dockSide == OverlayDockSide.LEFT) Gravity.LEFT else Gravity.RIGHT
+                )
+            }
+            view.measure(
+                View.MeasureSpec.makeMeasureSpec(clampedActiveW, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(clampedActiveH, View.MeasureSpec.EXACTLY)
+            )
+            position.width = clampedActiveW
+            position.height = clampedActiveH
+            position.x = edgeX
+            position.y = anchor
+            lastLayout = null
+            bubbleDrawable?.tuckProgress = startTuck
+            bubbleValue?.alpha = 1f - startTuck
+            runCatching { manager.updateViewLayout(view, position) }
+        } else {
+            isTucked = true
+        }
+
+        val fromX = if (tucked) position.x else edgeX
+        val toX = if (tucked) edgeX else activeX
+        val fromTuck = startTuck
+        val toTuck = if (tucked) 1f else 0f
+
+        var cancelled = false
+        snapAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = if (tucked) 260L else 240L
+            interpolator = DecelerateInterpolator()
+            addUpdateListener { anim ->
+                if (rootView !== view) {
+                    anim.cancel()
+                    return@addUpdateListener
+                }
+                val f = anim.animatedValue as Float
+                val currentTuck = fromTuck + (toTuck - fromTuck) * f
+                bubbleDrawable?.tuckProgress = currentTuck
+                bubbleValue?.alpha = (1f - currentTuck * 1.25f).coerceIn(0f, 1f)
+                val nextX = (fromX + (toX - fromX) * f).roundToInt()
+                if (nextX != position.x) {
+                    position.x = nextX
+                    lastLayout = null
+                    runCatching { manager.updateViewLayout(view, position) }
+                }
+            }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationCancel(animation: Animator) {
+                    cancelled = true
+                }
+
+                override fun onAnimationEnd(animation: Animator) {
+                    snapAnimator = null
+                    if (!cancelled && rootView === view && !dragging) {
+                        layoutOverlay(force = true)
+                    }
+                }
+            })
+            start()
+        }
     }
 
     private fun layoutOverlay(force: Boolean = false) {
@@ -491,9 +650,13 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         val availableWidth = (screenWidth - dp(8)).coerceAtLeast(1)
         val availableHeight = (screenHeight - dp(16)).coerceAtLeast(1)
         val expanded = panel?.visibility == View.VISIBLE
-        val diameter = bubbleDiameter().coerceAtMost(minOf(availableWidth, availableHeight))
+        if (expanded) isTucked = false
+        val effectiveTucked = isTucked && !expanded
+        val (rawCarrierW, rawCarrierH) = if (effectiveTucked) tuckedCarrierSize() else activeCarrierSize()
+        val carrierWidth = rawCarrierW.coerceAtMost(availableWidth)
+        val carrierHeight = rawCarrierH.coerceAtMost(availableHeight)
         val width = dp((296 * service.resources.configuration.fontScale.coerceIn(1f, 1.4f)).roundToInt())
-            .coerceIn(diameter, availableWidth)
+            .coerceIn(carrierWidth, availableWidth)
         val stacked = service.resources.configuration.fontScale > 1.3f || width < dp(296)
         detailRows.forEach { row ->
             val orientation = if (stacked) LinearLayout.VERTICAL else LinearLayout.HORIZONTAL
@@ -527,25 +690,49 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             }
         }
         if (expanded) panel?.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
-            View.MeasureSpec.makeMeasureSpec((availableHeight - diameter - dp(8)).coerceAtLeast(0), View.MeasureSpec.AT_MOST))
-        val layout = monitorOverlayLayout(availableWidth, availableHeight, diameter, width,
-            bubbleAnchorY, if (expanded) panel?.measuredHeight ?: 0 else 0, dp(8), expanded)
+            View.MeasureSpec.makeMeasureSpec((availableHeight - carrierHeight - dp(8)).coerceAtLeast(0), View.MeasureSpec.AT_MOST))
+        val layout = monitorOverlayLayout(
+            viewportWidth = availableWidth,
+            viewportHeight = availableHeight,
+            carrierWidth = carrierWidth,
+            carrierHeight = carrierHeight,
+            panelWidth = width,
+            anchorY = bubbleAnchorY,
+            panelContentHeight = if (expanded) panel?.measuredHeight ?: 0 else 0,
+            gap = dp(8),
+            expanded = expanded
+        )
         val maxX = (screenWidth - layout.width).coerceAtLeast(0)
         val targetX = if (dragging) position.x.coerceIn(0, maxX)
-            else monitorOverlayRightX(screenWidth, layout.width, overlayEdgeMargin())
-        val next = AppliedOverlayGeometry(layout.width, layout.height, targetX, layout.top,
-            layout.bubbleSize, layout.bubbleTop, layout.panelTop, layout.panelHeight)
+            else monitorOverlayDockedX(screenWidth, layout.width, overlayEdgeMargin(dockSide), dockSide, effectiveTucked)
+        val next = AppliedOverlayGeometry(
+            width = layout.width,
+            height = layout.height,
+            x = targetX,
+            y = layout.top,
+            carrierWidth = layout.carrierWidth,
+            carrierHeight = layout.carrierHeight,
+            carrierTop = layout.carrierTop,
+            panelTop = layout.panelTop,
+            panelHeight = layout.panelHeight,
+            dockSide = dockSide,
+            tucked = effectiveTucked
+        )
+        bubbleDrawable?.dockSide = dockSide
+        bubbleDrawable?.tuckProgress = if (effectiveTucked) 1f else 0f
+        bubbleValue?.alpha = if (effectiveTucked) 0f else 1f
         if (!force && next == lastLayout) return
-        bubbleAnchorY = layout.top + layout.bubbleTop
+        bubbleAnchorY = layout.top + layout.carrierTop
+        val carrierGravity = if (dockSide == OverlayDockSide.LEFT) Gravity.LEFT else Gravity.RIGHT
         bubble?.let { b ->
             val lp = (b.layoutParams as? FrameLayout.LayoutParams)
-                ?: FrameLayout.LayoutParams(layout.bubbleSize, layout.bubbleSize, Gravity.RIGHT)
-            if (lp.width != layout.bubbleSize || lp.height != layout.bubbleSize ||
-                lp.gravity != Gravity.RIGHT || lp.topMargin != layout.bubbleTop) {
-                lp.width = layout.bubbleSize
-                lp.height = layout.bubbleSize
-                lp.gravity = Gravity.RIGHT
-                lp.topMargin = layout.bubbleTop
+                ?: FrameLayout.LayoutParams(layout.carrierWidth, layout.carrierHeight, carrierGravity)
+            if (lp.width != layout.carrierWidth || lp.height != layout.carrierHeight ||
+                lp.gravity != carrierGravity || lp.topMargin != layout.carrierTop) {
+                lp.width = layout.carrierWidth
+                lp.height = layout.carrierHeight
+                lp.gravity = carrierGravity
+                lp.topMargin = layout.carrierTop
                 b.layoutParams = lp
             }
         }
@@ -572,7 +759,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         runCatching { manager.updateViewLayout(view, position) }
     }
 
-    private fun collapsePanel() {
+    private fun collapsePanel(scheduleIdle: Boolean = true) {
         closePanel?.cancel()
         detailExpanded = false
         panel?.apply {
@@ -580,12 +767,15 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
             alpha = 1f; scaleX = 1f; scaleY = 1f; translationY = 0f; visibility = View.GONE
         }
         bubble?.sendAccessibilityEvent(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED)
-        bubbleDrawable?.let { it.update(it.share, it.accentColor, it.busy, false) }
+        bubbleDrawable?.let { it.update(it.share, it.accentColor, it.busy, false, dockSide) }
         layoutOverlay()
+        if (scheduleIdle) scheduleIdleTuck()
     }
 
     private fun show() {
         if (rootView != null) return
+        loadOverlayPosition()
+        isTucked = false
         val textColor = Color.rgb(9, 9, 11)
         val mutedColor = Color.rgb(113, 113, 122)
         val borderColor = Color.rgb(228, 228, 231)
@@ -601,17 +791,19 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 if (v.width > 0 && v.height > 0) v.systemGestureExclusionRects = listOf(Rect(0, 0, v.width, v.height))
             }
         }
-        val ringDrawable = MonitorBubbleDrawable(service.resources.displayMetrics.density)
-        bubbleDrawable = ringDrawable
-        val rippleMask = InsetDrawable(
-            ShapeDrawable(OvalShape()).apply { paint.color = Color.WHITE },
-            dp(3)
-        )
+        val cocoonDrawable = MonitorCocoonDrawable(service.resources.displayMetrics.density).apply {
+            dockSide = this@MonitorAccessibilityBridge.dockSide
+        }
+        bubbleDrawable = cocoonDrawable
+        val rippleMask = GradientDrawable().apply {
+            cornerRadius = dp(28).toFloat()
+            setColor(Color.WHITE)
+        }
         val ball = FrameLayout(service).apply {
             clipToOutline = true
             background = android.graphics.drawable.RippleDrawable(
                 android.content.res.ColorStateList.valueOf(0x1409090B),
-                ringDrawable,
+                cocoonDrawable,
                 rippleMask)
             isClickable = true
             isFocusable = true
@@ -625,23 +817,33 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                 }
 
                 override fun performAccessibilityAction(host: View, action: Int, arguments: Bundle?): Boolean {
-                    if (action == AccessibilityNodeInfo.ACTION_EXPAND || action == AccessibilityNodeInfo.ACTION_COLLAPSE)
+                    if (action == AccessibilityNodeInfo.ACTION_EXPAND || action == AccessibilityNodeInfo.ACTION_COLLAPSE) {
+                        if (isTucked) {
+                            cancelIdleTuck()
+                            cancelSnapAnimation()
+                            isTucked = false
+                            cocoonDrawable.tuckProgress = 0f
+                            bubbleValue?.alpha = 1f
+                        }
                         return host.performClick()
+                    }
                     return super.performAccessibilityAction(host, action, arguments)
                 }
             }
         }
         val value = TextView(service).apply {
-            textSize = 14f; gravity = Gravity.CENTER
+            textSize = 13f; gravity = Gravity.CENTER
             typeface = Typeface.create("monospace", Typeface.BOLD)
             letterSpacing = -0.04f
             includeFontPadding = false
             fontFeatureSettings = "tnum"
+            setPadding(0, dp(10), 0, 0)
             setSingleLine(true)
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
         ball.addView(value, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
-        view.addView(ball, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.RIGHT))
+        val initialGravity = if (dockSide == OverlayDockSide.LEFT) Gravity.LEFT else Gravity.RIGHT
+        view.addView(ball, FrameLayout.LayoutParams(dp(56), dp(76), initialGravity))
         val box = LinearLayout(service).apply {
             orientation = LinearLayout.VERTICAL; setPadding(dp(15), dp(15), dp(15), dp(15))
         }
@@ -860,7 +1062,8 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
 
         view.addView(scroll, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
             FrameLayout.LayoutParams.WRAP_CONTENT))
-        var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f; var dragMaxX = 0; var dragMaxY = 0; var moved = false
+        var startX = 0; var startY = 0; var touchX = 0f; var touchY = 0f; var dragMaxX = 0; var dragMaxY = 0
+        var moved = false; var wasTuckedAtDown = false
         val slop = ViewConfiguration.get(service).scaledTouchSlop
         ball.setOnClickListener {
             ball.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
@@ -872,15 +1075,19 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         ball.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    cancelIdleTuck()
+                    cancelSnapAnimation()
+                    wasTuckedAtDown = isTucked
                     val (sw, sh) = overlaySize()
+                    val availableHeight = (sh - dp(16)).coerceAtLeast(1)
                     dragMaxX = (sw - position.width).coerceAtLeast(0)
-                    dragMaxY = (sh - position.height).coerceAtLeast(0)
+                    dragMaxY = (availableHeight - position.height).coerceAtLeast(0)
                     startX = position.x + ball.left; startY = bubbleAnchorY
                     touchX = event.rawX; touchY = event.rawY; moved = false
                     ball.drawableHotspotChanged(event.x, event.y); ball.isPressed = true
                     if (ValueAnimator.areAnimatorsEnabled()) {
                         ball.animate().cancel()
-                        ball.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80L).start()
+                        ball.animate().scaleX(0.93f).scaleY(0.93f).setDuration(80L).start()
                     }
                     true
                 }
@@ -889,19 +1096,51 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                     if (!moved && (abs(dx) > slop || abs(dy) > slop)) {
                         moved = true
                         ball.isPressed = false
-                        if (scroll.visibility == View.VISIBLE) {
-                            collapsePanel()
-                            val (sw, sh) = overlaySize()
-                            dragMaxX = (sw - position.width).coerceAtLeast(0)
-                            dragMaxY = (sh - position.height).coerceAtLeast(0)
-                            startX = position.x
-                            startY = position.y
-                        }
                         dragging = true
+                        if (scroll.visibility == View.VISIBLE) {
+                            collapsePanel(scheduleIdle = false)
+                        }
+                        val (sw, sh) = overlaySize()
+                        val availableWidth = (sw - dp(8)).coerceAtLeast(1)
+                        val availableHeight = (sh - dp(16)).coerceAtLeast(1)
+                        val (rawW, rawH) = activeCarrierSize()
+                        val activeW = rawW.coerceIn(1, availableWidth)
+                        val activeH = rawH.coerceIn(1, availableHeight)
+                        if (isTucked || scroll.visibility == View.VISIBLE || position.width != activeW || position.height != activeH) {
+                            isTucked = false
+                            cocoonDrawable.tuckProgress = 0f
+                            value.alpha = 1f
+                            val edgeX = if (dockSide == OverlayDockSide.LEFT) 0 else (sw - activeW).coerceAtLeast(0)
+                            val anchor = bubbleAnchorY.coerceIn(0, (availableHeight - activeH).coerceAtLeast(0))
+                            ball.layoutParams = FrameLayout.LayoutParams(
+                                activeW,
+                                activeH,
+                                if (dockSide == OverlayDockSide.LEFT) Gravity.LEFT else Gravity.RIGHT
+                            )
+                            view.measure(
+                                View.MeasureSpec.makeMeasureSpec(activeW, View.MeasureSpec.EXACTLY),
+                                View.MeasureSpec.makeMeasureSpec(activeH, View.MeasureSpec.EXACTLY)
+                            )
+                            position.width = activeW
+                            position.height = activeH
+                            if (wasTuckedAtDown) {
+                                position.x = edgeX
+                            }
+                            position.y = anchor
+                            bubbleAnchorY = anchor
+                            lastLayout = null
+                            runCatching { manager.updateViewLayout(view, position) }
+                        }
+                        dragMaxX = (sw - activeW).coerceAtLeast(0)
+                        dragMaxY = (availableHeight - activeH).coerceAtLeast(0)
+                        startX = position.x
+                        startY = position.y
                     }
                     if (moved) {
+                        val (sw, _) = overlaySize()
                         val nx = (startX + dx.toInt()).coerceIn(0, dragMaxX)
                         val ny = (startY + dy.toInt()).coerceIn(0, dragMaxY)
+                        cocoonDrawable.dockSide = monitorOverlaySnapSide(nx + position.width / 2, sw)
                         if (nx != position.x || ny != position.y) {
                             position.x = nx
                             position.y = ny
@@ -920,9 +1159,64 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                         ball.animate().cancel()
                         ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     }
-                    if (!wasMoved) ball.performClick() else {
+                    if (!wasMoved) {
+                        if (wasTuckedAtDown) {
+                            ball.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            setTucked(false, animate = true)
+                            scheduleIdleTuck()
+                        } else {
+                            ball.performClick()
+                        }
+                    } else {
+                        val (sw, sh) = overlaySize()
+                        val availableWidth = (sw - dp(8)).coerceAtLeast(1)
+                        val availableHeight = (sh - dp(16)).coerceAtLeast(1)
+                        val (rawW, rawH) = activeCarrierSize()
+                        val activeW = rawW.coerceIn(1, availableWidth)
+                        val activeH = rawH.coerceIn(1, availableHeight)
+                        val newSide = monitorOverlaySnapSide(position.x + activeW / 2, sw)
+                        dockSide = newSide
+                        cocoonDrawable.dockSide = newSide
+                        val clampedAnchor = bubbleAnchorY.coerceIn(0, (availableHeight - activeH).coerceAtLeast(0))
+                        bubbleAnchorY = clampedAnchor
+                        saveOverlayPosition(newSide, monitorOverlayAnchorRatio(clampedAnchor, availableHeight, activeH))
                         ball.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                        layoutOverlay(force = true)
+
+                        val fromX = position.x
+                        val toX = monitorOverlayDockedX(sw, activeW, overlayEdgeMargin(newSide), newSide, tucked = false)
+                        if (fromX != toX && ValueAnimator.areAnimatorsEnabled()) {
+                            var cancelled = false
+                            snapAnimator = ValueAnimator.ofInt(fromX, toX).apply {
+                                duration = 220L
+                                interpolator = DecelerateInterpolator()
+                                addUpdateListener { anim ->
+                                    if (rootView !== view) {
+                                        anim.cancel()
+                                        return@addUpdateListener
+                                    }
+                                    position.x = anim.animatedValue as Int
+                                    lastLayout = null
+                                    runCatching { manager.updateViewLayout(view, position) }
+                                }
+                                addListener(object : AnimatorListenerAdapter() {
+                                    override fun onAnimationCancel(animation: Animator) {
+                                        cancelled = true
+                                    }
+
+                                    override fun onAnimationEnd(animation: Animator) {
+                                        snapAnimator = null
+                                        if (!cancelled && rootView === view && !dragging) {
+                                            layoutOverlay(force = true)
+                                            scheduleIdleTuck()
+                                        }
+                                    }
+                                })
+                                start()
+                            }
+                        } else {
+                            layoutOverlay(force = true)
+                            scheduleIdleTuck()
+                        }
                     }
                     true
                 }
@@ -934,17 +1228,27 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
                         ball.animate().cancel()
                         ball.animate().scaleX(1f).scaleY(1f).setDuration(120L).start()
                     }
-                    if (wasDragging) layoutOverlay(force = true)
+                    if (wasDragging) {
+                        layoutOverlay(force = true)
+                        scheduleIdleTuck()
+                    } else if (!isTucked && scroll.visibility != View.VISIBLE) {
+                        scheduleIdleTuck()
+                    }
                     true
                 }
                 else -> false
             }
         }
         try {
+            val (_, screenHeight) = overlaySize()
+            val availableHeight = (screenHeight - dp(16)).coerceAtLeast(1)
+            val (_, rawH) = activeCarrierSize()
+            bubbleAnchorY = loadAnchorY(availableHeight, rawH.coerceAtMost(availableHeight))
             manager.addView(view, position); rootView = view; bubble = ball; bubbleValue = value; panel = scroll; detail = label
             expandDetail = detailToggle
             renderOverlay()
             layoutOverlay(force = true)
+            scheduleIdleTuck()
         }
         catch (_: Exception) { monitor.notice("悬浮球无法显示，请检查辅助功能服务状态") }
     }
@@ -959,12 +1263,12 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         val drawable = bubbleDrawable ?: return
         if (busy && ValueAnimator.areAnimatorsEnabled()) {
             if (scanAnimator == null) {
-                scanAnimator = ValueAnimator.ofFloat(0f, 360f).apply {
-                    duration = 1200L
+                scanAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1400L
                     repeatCount = ValueAnimator.INFINITE
                     interpolator = LinearInterpolator()
                     addUpdateListener { anim ->
-                        drawable.scanAngle = anim.animatedValue as Float
+                        drawable.scanPhase = anim.animatedValue as Float
                     }
                     start()
                 }
@@ -972,7 +1276,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         } else {
             scanAnimator?.cancel()
             scanAnimator = null
-            drawable.scanAngle = 0f
+            drawable.scanPhase = 0f
         }
     }
 
@@ -984,6 +1288,11 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         val valueColor = if (share != null) accent else Color.rgb(113, 113, 122)
         val state = monitor.state.value
         val isExpanded = panel?.visibility == View.VISIBLE
+        if (state.busy && isTucked && !dragging) {
+            setTucked(false, animate = true)
+        } else if (!state.busy && !isTucked && !isExpanded && !dragging && idleTuckJob == null && snapAnimator == null) {
+            scheduleIdleTuck()
+        }
         bubbleValue?.text = if (value.endsWith("%")) {
             SpannableString(value).apply {
                 setSpan(RelativeSizeSpan(0.72f), value.length - 1, value.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -992,7 +1301,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         bubbleValue?.setTextColor(valueColor)
         val previousTarget = bubbleDrawable?.share
         val previousDisplay = bubbleDrawable?.displayShare
-        bubbleDrawable?.update(share, accent, state.busy, isExpanded)
+        bubbleDrawable?.update(share, accent, state.busy, isExpanded, dockSide)
         if (share == null) {
             shareAnimator?.cancel()
             shareAnimator = null
@@ -1076,6 +1385,11 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
     }
 
     private fun expand(finding: MonitorFinding?, automatic: Boolean) {
+        cancelIdleTuck()
+        cancelSnapAnimation()
+        isTucked = false
+        bubbleDrawable?.tuckProgress = 0f
+        bubbleValue?.alpha = 1f
         val opening = panel?.visibility != View.VISIBLE
         if (opening || panelFinding?.id != finding?.id) detailExpanded = false
         panelFinding = finding
@@ -1102,6 +1416,8 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         }
     }
     private fun hide() {
+        cancelIdleTuck()
+        cancelSnapAnimation()
         scanAnimator?.cancel(); scanAnimator = null
         shareAnimator?.cancel(); shareAnimator = null
         bubble?.animate()?.cancel()
@@ -1111,7 +1427,7 @@ class MonitorAccessibilityBridge(private val service: AccessibilityService, priv
         panel = null; detail = null; concentrationCard = null; concentrationTrack = null
         concentrationFill = null; concentrationSpacer = null; secondaryActionRow = null
         expandDetail = null; detailExpanded = false; displayedFindingId = null
-        panelFinding = null; dragging = false; lastLayout = null; actions.clear(); detailValues.clear(); detailRows.clear()
+        panelFinding = null; dragging = false; isTucked = false; lastLayout = null; actions.clear(); detailValues.clear(); detailRows.clear()
     }
     fun onConfigurationChanged() {
         if (rootView == null) return
